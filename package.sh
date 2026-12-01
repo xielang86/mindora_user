@@ -77,6 +77,7 @@ OPS_FILES=(
   requirments.txt
   deploy_user_server.sh
   systemd/mindora-user.service
+  systemd/mindora-user.env.example
   debug_server.py             # 调试页需读取按启动时间轮换的 LLM 日志
   tool/migrate_profile_v2.py   # 停服后用于旧单 key 画像离线迁移与校验
   tool/migrate_sleep_scores.py # 睡眠分数离线回填与校验
@@ -89,9 +90,6 @@ OPS_FILES=(
 INSTALL_FILES=(
   data/popup_survey_config.json
   certs/AppleRootCA-G3.cer
-  systemd/mindora.env.example
-  systemd/mindora-user.env.example
-  systemd/mindora-auth.env.example
 )
 
 REQUIRED=( "${PY_MODULES[@]}" "${READ_ONLY_DATA[@]}" "${OPS_FILES[@]}" )

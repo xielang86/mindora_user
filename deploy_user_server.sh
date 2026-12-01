@@ -75,12 +75,22 @@ env_value() {
   local name=$1 unit_file=${2:-"$SOURCE_DIR/systemd/$SERVICE"} file value result=""
   while IFS= read -r file; do
     [[ -f "$file" ]] || continue
-    value="$(awk -F= -v key="$name" '$1 == key {print substr($0, index($0, "=") + 1)}' "$file" | tail -n 1)"
-    if awk -F= -v key="$name" '$1 == key {found=1} END {exit !found}' "$file"; then
-      value="${value#\"}"
-      value="${value%\"}"
-      result="$value"
-    fi
+    value="$(awk -v key="$name" '
+      $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+        value = substr($0, index($0, "=") + 1)
+        sub(/^[[:space:]]+/, "", value)
+        sub(/[[:space:]]+$/, "", value)
+        found = 1
+      }
+      END { if (found) print "=" value }
+    ' "$file")"
+    [[ -n "$value" ]] || continue
+    value="${value#=}"
+    case "$value" in
+      \"*\") value="${value:1:-1}" ;;
+      \'*\') value="${value:1:-1}" ;;
+    esac
+    result="$value"
   done < <(sed -n 's/^EnvironmentFile=//p' "$unit_file")
   printf '%s' "$result"
 }
@@ -158,8 +168,7 @@ if ((UPDATE_MODE)); then
 fi
 
 for path in user_server.py requirments.txt \
-            systemd/mindora-user.service systemd/mindora.env.example \
-            systemd/mindora-user.env.example systemd/mindora-auth.env.example; do
+            systemd/mindora-user.service systemd/mindora-user.env.example; do
   [[ -f "$SOURCE_DIR/$path" ]] || { echo "Missing $SOURCE_DIR/$path" >&2; exit 1; }
 done
 if [[ ! -f "$PUBLIC_KEY_SOURCE" ]]; then
@@ -249,45 +258,34 @@ command -v tar >/dev/null || { echo 'tar is required.' >&2; exit 1; }
 lock_deployment
 
 install -d -m 0755 "$ENV_DIR" "$APP_DIR/data" "$APP_DIR/user_server_logs"
-if [[ ! -e "$ENV_DIR/mindora.env" ]]; then
-  # The example's known JWT_SECRET_KEY placeholder must never enable HS256 fallback.
-  sed 's/^JWT_SECRET_KEY=__CHANGE_ME_RANDOM__$/JWT_SECRET_KEY=/' \
-    "$SOURCE_DIR/systemd/mindora.env.example" > "$ENV_DIR/mindora.env"
-  chmod 0600 "$ENV_DIR/mindora.env"
+user_env="$ENV_DIR/mindora-user.env"
+if [[ ! -e "$user_env" ]]; then
+  install -m 0600 "$SOURCE_DIR/systemd/mindora-user.env.example" "$user_env"
 fi
-if [[ ! -e "$ENV_DIR/mindora-user.env" ]]; then
-  install -m 0600 "$SOURCE_DIR/systemd/mindora-user.env.example" "$ENV_DIR/mindora-user.env"
-fi
-if [[ -z "$(env_value JWT_PUBLIC_KEY_PATH)" ]]; then
-  user_env="$ENV_DIR/mindora-user.env"
-  cp -a "$user_env" "$user_env.backup.$(date +%Y%m%d_%H%M%S)"
-  python3.12 - "$user_env" "$ENV_DIR/jwt_public.pem" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-line = f"JWT_PUBLIC_KEY_PATH={sys.argv[2]}"
-lines = [item for item in path.read_text().splitlines() if not item.startswith("JWT_PUBLIC_KEY_PATH=")]
-path.write_text("\n".join([*lines, line]) + "\n")
-PY
-  chmod 0600 "$user_env"
-  echo "Added JWT_PUBLIC_KEY_PATH to $user_env (backup created)."
-fi
-if [[ ! -e "$ENV_DIR/mindora-auth.env" ]]; then
-  install -m 0600 "$SOURCE_DIR/systemd/mindora-auth.env.example" "$ENV_DIR/mindora-auth.env"
-fi
-while IFS= read -r env_file; do
-  [[ -f "$env_file" ]] || { echo "Missing required systemd EnvironmentFile: $env_file" >&2; exit 1; }
-done < <(sed -n 's/^EnvironmentFile=//p' "$SOURCE_DIR/systemd/mindora-user.service")
 configured_run_dir="$(env_value RUN_DIR)"
-if [[ "$configured_run_dir" != "$APP_DIR" ]]; then
-  echo "RUN_DIR in $ENV_DIR must be $APP_DIR (got $configured_run_dir)." >&2
+if [[ -n "$configured_run_dir" && "$configured_run_dir" != "$APP_DIR" ]]; then
+  echo "RUN_DIR in $user_env must be $APP_DIR (got $configured_run_dir)." >&2
   exit 1
 fi
 configured_key_path="$(env_value JWT_PUBLIC_KEY_PATH)"
-if [[ "$configured_key_path" != "$ENV_DIR/jwt_public.pem" ]]; then
-  echo "JWT_PUBLIC_KEY_PATH in $ENV_DIR must be $ENV_DIR/jwt_public.pem (got $configured_key_path)." >&2
+if [[ -n "$configured_key_path" && "$configured_key_path" != "$ENV_DIR/jwt_public.pem" ]]; then
+  echo "JWT_PUBLIC_KEY_PATH in $user_env must be $ENV_DIR/jwt_public.pem (got $configured_key_path)." >&2
   exit 1
+fi
+defaults=()
+if [[ -z "$configured_run_dir" ]]; then defaults+=("RUN_DIR=$APP_DIR"); fi
+if [[ -z "$configured_key_path" ]]; then defaults+=("JWT_PUBLIC_KEY_PATH=$ENV_DIR/jwt_public.pem"); fi
+if ((${#defaults[@]})); then
+  backup="$(mktemp "$user_env.backup.XXXXXXXX")"
+  cp -p -- "$user_env" "$backup"
+  env_tmp="$(mktemp "$user_env.tmp.XXXXXXXX")"
+  trap 'rm -f -- "$env_tmp"' EXIT
+  cat -- "$user_env" > "$env_tmp"
+  # systemd uses the last assignment when a key appears more than once.
+  printf '\n%s\n' "${defaults[@]}" >> "$env_tmp"
+  mv -T -- "$env_tmp" "$(realpath -- "$user_env")"
+  trap - EXIT
+  printf 'Completed %s using deployment defaults (backup: %s).\n' "$user_env" "$backup"
 fi
 
 if ! python3.12 -m venv "$VENV_DIR"; then
