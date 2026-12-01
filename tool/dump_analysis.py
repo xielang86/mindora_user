@@ -49,6 +49,7 @@ ANALYSIS_TYPES = [
   "analysis_sleep_month",
   "analysis_explore",
 ]
+SLEEP_METRIC_BEHAVIOR_KEYS = ("sleep_in_bed", "sleep_stage_unspecified")
 
 
 # ── 与服务端 analysis_builders 同口径的源数据计算 ──────────────────
@@ -447,11 +448,12 @@ def main():
   )
 
   out_dir = Path(args.out or f"out_analysis/{uid}_{int(time.time())}")
-  out_dir.mkdir(parents=True, exist_ok=True)
+  out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
   print(f"target: {base_url}  uid={uid}  date={args.date}")
+  has_sleep_source = args.sleep_data_count > 0
   profile_wrapped = client.query_profile(
-    sleep_data_count=args.sleep_data_count, include_behaviors=False,
+    sleep_data_count=args.sleep_data_count, include_behaviors=has_sleep_source,
     include_sop_tag_profile=args.include_sop_tag_profile,
     include_sop_recommendation_details=args.include_sop_recommendation_details,
   )
@@ -464,6 +466,12 @@ def main():
   if profile_resp.get("code") == 0 and not isinstance(profile, dict):
     fetch_errors.append("query_profile: response missing data.user_profile object")
   profile = profile if isinstance(profile, dict) else {}
+  # /analysis uses these raw HealthKit samples alongside the saved nightly records.
+  # Keep only the inputs needed for replay in the local export.
+  behaviors = profile.pop("behaviors", None)
+  profile.pop("health_sync_days", None)
+  if isinstance(behaviors, dict):
+    profile["behaviors"] = {key: behaviors[key] for key in SLEEP_METRIC_BEHAVIOR_KEYS if key in behaviors}
   (out_dir / "query_profile.json").write_text(json.dumps(profile_resp, ensure_ascii=False, indent=2))
 
   responses: dict[str, dict] = {}
@@ -489,7 +497,7 @@ def main():
       print(f"  {error}", file=sys.stderr)
     sys.exit(2)
 
-  checker = run_checks(profile, responses, args.date, has_sleep_source=args.sleep_data_count > 0,
+  checker = run_checks(profile, responses, args.date, has_sleep_source=has_sleep_source,
                        timezone=args.timezone, language=args.language)
   diagnostic = deployment_diagnostic(responses)
   previous_revision = None

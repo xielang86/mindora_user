@@ -1,5 +1,6 @@
 """Offline exporter checks follow the public cards and duration-aware scores."""
 import datetime
+import json
 import sys
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ from tool.dump_analysis import deployment_diagnostic, run_checks, source_data_di
 from user_profile import UserProfile, SleepResult, SleepElement, SleepPlan
 
 
-def _case():
+def _case(behaviors=None):
     ts=int(datetime.datetime(2026,9,14,18,tzinfo=datetime.timezone.utc).timestamp())
     p=UserProfile(last_request_timezone="Asia/Shanghai",last_request_language="zh-Hans",
         sleep_plan=SleepPlan(target_duration_min=450,target_bed_time="02:00",target_wake_time="06:00"),sleep_data=[
@@ -19,6 +20,8 @@ def _case():
             first_sleep_time="02:00",wake_time="06:00",in_bed_intervals=[(ts-260*60,ts)],
             sleep_status=[SleepElement(start_time=ts-240*60,duration=100,sleep_type="deep"),
                           SleepElement(start_time=ts-140*60,duration=140,sleep_type="rem")])])
+    if behaviors is not None:
+        p.behaviors = behaviors
     d=SimpleNamespace(date="2026-09-17",start_date=None,end_date=None,language="zh-Hans",timezone="Asia/Shanghai",modules=[])
     builders={"analysis_overview":build_overview,"analysis_sleep_day":build_sleep_day,
               "analysis_sleep_week":build_sleep_week,"analysis_sleep_month":build_sleep_month,"analysis_explore":build_explore}
@@ -103,6 +106,40 @@ def test_partial_fetch_stops_before_scoring_and_keeps_error_artifacts(monkeypatc
     assert exc.value.code == 2
     assert "query_profile" in (tmp_path / "FETCH_ERRORS.md").read_text()
     assert not (tmp_path / "CHECK_REPORT.md").exists()
+
+
+def test_export_retains_raw_sleep_inputs_for_reconciliation(monkeypatch, tmp_path):
+    profile, _ = _case()
+    stage_start = profile["sleep_data"][0]["sleep_status"][0]["start_time"]
+    behaviors = {
+        "sleep_stage_unspecified": [(stage_start, 60)],
+        "sleep_in_bed": [(stage_start, 60)],
+        "heart_rate": [(stage_start, 60)],
+    }
+    profile, responses = _case(behaviors)
+    assert responses["analysis_overview"]["data"]["sleep_metrics"]["stage_classification"] == "contains_unspecified"
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def query_profile(self, **kwargs):
+            assert kwargs["include_behaviors"] is True
+            return {"ok": True, "response": {"code": 0, "data": {"user_profile": profile}}}
+
+        def _analysis_request(self, request_type, data):
+            return {"ok": True, "response": {"code": 0, **responses[request_type]}}
+
+    monkeypatch.setattr(dump_analysis, "UserServerClient", Client)
+    monkeypatch.setattr(sys, "argv", ["dump_analysis", "--date", "2026-09-17", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        dump_analysis.main()
+    assert exc.value.code == 0
+    exported = json.loads((tmp_path / "query_profile.json").read_text())["data"]["user_profile"]
+    assert exported["behaviors"] == {
+        "sleep_stage_unspecified": [[stage_start, 60]],
+        "sleep_in_bed": [[stage_start, 60]],
+    }
 
 
 def test_explore_score_without_latest_night_reports_error_instead_of_crashing():
