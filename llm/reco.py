@@ -11,6 +11,7 @@ from typing import Any, List, Optional
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
+from common.languages import account_language
 
 from llm.ark_chat import VolcEngineArkChat
 from llm.router import ModelRouter
@@ -218,7 +219,7 @@ User profile JSON:
 {_summarize_profile_for_prompt(profile)}
 
 Current sleep analysis and advice (rule-computed from the user's own data; last night vs their 7-day baseline):
-{_sleep_analysis_summary(profile, getattr(profile, "last_request_language", None) or "en")}
+{_sleep_analysis_summary(profile, account_language(profile))}
 
 Sleep intervention knowledge base:
 {knowledge}
@@ -332,7 +333,7 @@ User profile JSON:
 {_summarize_profile_for_prompt(profile)}
 
 Current sleep analysis and advice (rule-computed from the user's own data; last night vs their 7-day baseline):
-{_sleep_analysis_summary(profile, getattr(profile, "last_request_language", None) or "en")}
+{_sleep_analysis_summary(profile, account_language(profile))}
 
 Sleep intervention knowledge base:
 {knowledge}

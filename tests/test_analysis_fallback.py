@@ -13,14 +13,11 @@ from __future__ import annotations
 import datetime
 import threading
 import time
-import types
 
 import pytest
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import user_server as us
-from analysis_content import AnalysisContentService
 from analysis_fallback import (
   build_fallback_insight, build_fallback_report, fallback_modules_for,
 )
@@ -134,7 +131,7 @@ class TestFallbackBuilders:
 class TestCalcSleepInsightFallback:
   def test_no_data_generates_fallback(self):
     serv = _serv()
-    profile = UserProfile(uid_emb=[], last_request_language="zh-Hans")
+    profile = UserProfile(uid_emb=[], profile=Profile(language="zh-Hans"))
     result = serv.calc_sleep_insight("u1", profile)
     assert result is not None
     assert result.llm_used is False
@@ -254,17 +251,17 @@ class TestCalcAnalysisReportsFallback:
     assert day[0].modules["sleep_scenarios"]["description"] == "No sleep-scene usage was recorded last night."
 
 
-# ── 3b. 语言漂移重生成（last_request_language 为唯一事实源） ─────────────────
+# ── 3b. 账号语言变更后重新生成 ─────────────────
 
 class TestLanguageDriftRegeneration:
   def test_fallback_insight_regenerated_on_language_switch(self):
     """零记录兜底 insight：语言漂移即时重建（模板零成本，切语言即时生效）。"""
     serv = _serv()
-    profile = UserProfile(uid_emb=[], last_request_language="zh-Hans")
+    profile = UserProfile(uid_emb=[], profile=Profile(language="zh-Hans"))
     profile.sleep_insight = serv.calc_sleep_insight("u1", profile)
     assert profile.sleep_insight.language == "zh-Hans"
-    # 用户切到英文（update_profile 信封 data.language="en"）
-    profile.last_request_language = "en"
+    # 用户切到英文。
+    profile.profile.language = "en"
     result = serv.calc_sleep_insight("u1", profile)
     assert result is not profile.sleep_insight
     assert result.language == "en"
@@ -273,19 +270,20 @@ class TestLanguageDriftRegeneration:
   def test_fallback_insight_template_only_language_no_regen_loop(self):
     """ja 等无模板的语言归一为 en：已存 en 兜底不被误判漂移而每次重建。"""
     serv = _serv()
-    profile = UserProfile(uid_emb=[], last_request_language="ja")
+    profile = UserProfile(uid_emb=[], profile=Profile(language="ja"))
     first = serv.calc_sleep_insight("u1", profile)
     assert first.language == "en"
     profile.sleep_insight = first
     assert serv.calc_sleep_insight("u1", profile) is first
 
-  def test_real_insight_kept_when_data_aged_out_despite_drift(self):
-    """数据轮换掉后只剩真实报告：语言漂移也不出兜底覆盖（无数据无法重建）。"""
+  def test_other_language_insight_replaced_by_template_when_data_aged_out(self):
+    """原始数据已轮换时，用目标语言模板代替旧语言文案。"""
     serv = _serv()
-    profile = UserProfile(uid_emb=[], last_request_language="zh-Hans")
+    profile = UserProfile(uid_emb=[], profile=Profile(language="zh-Hans"))
     profile.sleep_insight = _real_report("Keep me")  # 历史 LLM 报告，language="en"
     result = serv.calc_sleep_insight("u1", profile)
-    assert result.greeting.title == "Keep me"
+    assert result.language == "zh-Hans"
+    assert not result.llm_used
 
   def test_real_insight_regenerated_on_language_drift(self, monkeypatch):
     """有数据 + 真实报告语言漂移：不再复用，走 LLM 按新语言重生成。"""
@@ -320,10 +318,10 @@ class TestLanguageDriftRegeneration:
   def test_fallback_reports_regenerated_on_language_drift(self):
     """零记录兜底 reports：语言漂移后同周期 upsert 为新语言，不是两条并存。"""
     serv = _serv()
-    profile = UserProfile(uid_emb=[], last_request_language="zh-Hans")
+    profile = UserProfile(uid_emb=[], profile=Profile(language="zh-Hans"))
     profile.analysis_reports = serv.calc_analysis_reports("u1", profile)
     assert profile.analysis_reports["analysis_overview"][0].language == "zh-Hans"
-    profile.last_request_language = "en"
+    profile.profile.language = "en"
     reports = serv.calc_analysis_reports("u1", profile)
     assert reports is not None
     overview = reports["analysis_overview"]
@@ -403,7 +401,7 @@ class TestLanguageDriftRegeneration:
 class TestEnsureFallbackContent:
   def test_fills_gaps_and_reports_changed(self):
     serv = _serv()
-    profile = UserProfile(uid_emb=[], last_request_language="zh-Hans")
+    profile = UserProfile(uid_emb=[], profile=Profile(language="zh-Hans"))
     changed = serv.content.ensure_fallback_content("u1", profile)
     assert changed is True
     assert profile.sleep_insight is not None
@@ -453,11 +451,13 @@ class TestAnalysisNeededWithFallback:
     profile.analysis_reports["analysis_sleep_day"][0].input_fingerprint = explore_input_fingerprint(profile, "en")
     return profile
 
-  def test_same_day_fallback_report_still_needed(self):
+  def test_same_day_rule_report_with_current_facts_does_not_retry(self):
     server = us.UserServer.__new__(us.UserServer)
     profile = self._profile_with_day_report(llm_used=False)
     needed, ts = server._analysis_needed(profile)
-    assert needed is True and ts is not None
+    assert needed is False and ts is not None
+    profile.analysis_reports["analysis_sleep_day"][0].input_fingerprint = None
+    assert server._analysis_needed(profile)[0] is True
 
   def test_same_day_real_report_not_needed(self):
     server = us.UserServer.__new__(us.UserServer)
@@ -467,58 +467,6 @@ class TestAnalysisNeededWithFallback:
 
 
 # ── 6. /analysis 端点：零数据用户首次请求即见兜底 ───────────────────────────
-
-def _build_zero_data_app(profile: UserProfile):
-  """真实 handle_analysis_http + 真实 builders + 真 AnalysisContentService（无 LLM）。"""
-  saved: dict = {}
-
-  class FakeUserServ:
-    content = AnalysisContentService(lambda: None)
-
-    def get_profile(self, uid):
-      return profile if uid == "test_uid" else None
-
-    def save_profile(self, uid, p):
-      saved[uid] = p
-
-    def note_request_meta(self, uid, timezone, language, fill_only=True):
-      # 与真实实现同口径（fill_only 补缺）：兜底内容语言以画像登记值为准
-      if fill_only:
-        if not profile.last_request_timezone:
-          profile.last_request_timezone = timezone
-        if not profile.last_request_language:
-          profile.last_request_language = language
-
-  class FakeSrv:
-    def __init__(self):
-      self.user_serv = FakeUserServ()
-      self._activity = {}
-      self._llm_last_attempt = {}
-      self.scheduled = []
-
-    def _parse_for_uid(self, data):
-      return data.uid if data.uid else None
-
-    def _mark_activity(self, uid):
-      self._activity[uid] = time.time()
-
-    async def _schedule_llm_update_if_needed(self, uid, skip_reco=False, skip_analysis=False, delay=0):
-      self.scheduled.append(uid)
-
-  srv = FakeSrv()
-  for name in (
-    "handle_analysis_http", "_build_analysis_data", "_build_overview",
-    "_build_sleep_day", "_build_sleep_week", "_build_sleep_month",
-    "_build_explore", "get_overall_score", "_filter_modules", "_analysis_needed",
-  ):
-    setattr(srv, name, types.MethodType(getattr(us.UserServer, name), srv))
-  srv._newest_sleep_ts = us.UserServer._newest_sleep_ts  # staticmethod：直接赋值，不绑定
-
-  app = web.Application()
-  app.router.add_post("/analysis", srv.handle_analysis_http)
-  app.saved = saved
-  return app
-
 
 def _analysis_body(request_type="analysis_overview", **data_overrides):
   data = {"uid": "test_uid", "language": "zh-Hans", "timezone": "Asia/Shanghai"}
@@ -531,8 +479,10 @@ def _analysis_body(request_type="analysis_overview", **data_overrides):
 
 class TestAnalysisEndpointFallback:
   @pytest.mark.asyncio
-  async def test_zero_data_user_gets_fallback_immediately(self):
-    app = _build_zero_data_app(UserProfile(uid_emb=[]))
+  async def test_zero_data_user_gets_fallback_immediately(self, profile_http_server):
+    service = profile_http_server.user_serv
+    service.save_profile("test_uid", UserProfile(uid_emb=[]))
+    app = profile_http_server.app
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/analysis", json=_analysis_body())
       assert resp.status == 200
@@ -541,15 +491,17 @@ class TestAnalysisEndpointFallback:
       assert insight["title"]
       assert "Mindora" in insight["description"]
     # 兜底已落库（下次不再重复生成），且标记 llm_used=False
-    saved_profile = app.saved["test_uid"]
+    saved_profile = service.get_profile("test_uid")
     report = saved_profile.analysis_reports["analysis_overview"][0]
     assert report.llm_used is False
     assert saved_profile.sleep_insight is not None
     assert saved_profile.sleep_insight.llm_used is False
 
   @pytest.mark.asyncio
-  async def test_zero_data_explore_uses_documented_cards(self):
-    app = _build_zero_data_app(UserProfile(uid_emb=[]))
+  async def test_zero_data_explore_uses_documented_cards(self, profile_http_server):
+    service = profile_http_server.user_serv
+    service.save_profile("test_uid", UserProfile(uid_emb=[]))
+    app = profile_http_server.app
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/analysis", json=_analysis_body("analysis_explore"))
       assert resp.status == 200
@@ -560,11 +512,16 @@ class TestAnalysisEndpointFallback:
       assert payload["data"]["data_ready"] is False
 
   @pytest.mark.asyncio
-  async def test_second_request_idempotent_no_extra_save(self):
-    app = _build_zero_data_app(UserProfile(uid_emb=[]))
+  async def test_second_request_idempotent_no_extra_save(self, profile_http_server):
+    service = profile_http_server.user_serv
+    service.save_profile("test_uid", UserProfile(uid_emb=[]))
+    initial_revision = service.get_revision("test_uid")
+    app = profile_http_server.app
     async with TestClient(TestServer(app)) as client:
-      await client.post("/analysis", json=_analysis_body())
-      assert len(app.saved) == 1
       resp = await client.post("/analysis", json=_analysis_body())
       assert resp.status == 200
-      assert len(app.saved) == 1  # 内容已齐，不再落库
+      saved_revision = service.get_revision("test_uid")
+      assert saved_revision > initial_revision
+      resp = await client.post("/analysis", json=_analysis_body())
+      assert resp.status == 200
+      assert service.get_revision("test_uid") == saved_revision

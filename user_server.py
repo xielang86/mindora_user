@@ -20,7 +20,10 @@ from aiohttp import ClientSession, web
 
 import analysis_builders
 import profile_query_gate
-from analysis_content import AnalysisContentService, explore_input_fingerprint, _profile_language
+from analysis_content import AnalysisContentService, explore_input_fingerprint, _profile_language, bedtime_advice_data_stale, decide_weekly_sleep_copy
+from analysis_fallback import fallback_modules_for
+from common.languages import normalize_language
+from common.sleep_copy import apply_analysis_copy
 from config import Config
 from common.jwt_keys import verify_token
 from profile_service import UserProfileServ
@@ -348,6 +351,9 @@ class UserServer:
     """
     from sleep_session_builder import resolve_sleep_onset, resolve_sleep_onset_efficiency
     profile_dict = profile.model_dump()
+    profile_dict.pop("weekly_sleep_copy", None)
+    if profile_dict.get("bedtime_advice"):
+      profile_dict["bedtime_advice"].pop("llm_used", None)
     profile_dict.pop("health_sync_field_versions", None)
     profile_dict.pop("health_sync_timezone", None)
 
@@ -621,9 +627,8 @@ class UserServer:
     返回 (是否需要, 最新夜晚 ts)。状态全部来自持久化画像，重启后判定不变：
       - 有夜晚但从未生成过日报告 → 需要
       - 最新夜晚日期 > 最新日报告日期 → 需要（醒来了新的一天）
-      - 最新夜晚日期 == 最新日报告日期，但最新报告是零数据兜底（llm_used=False）
-        → 需要（第一晚到达同日，兜底应被真分析替换）
-      - 最新夜晚日期 == 最新真实日报告日期 → 不需要（今天的已生成，零散包不重复烧 LLM）
+      - 同日的零数据兜底与实际夜晚指纹不同 → 需要
+      - 同日规则报告或润色报告的事实指纹仍匹配 → 不需要
     """
     newest_ts = self._newest_sleep_ts(profile)
     if newest_ts is None:
@@ -642,9 +647,24 @@ class UserServer:
       return True, newest_ts
     if latest_report.input_fingerprint != explore_input_fingerprint(profile, latest_report.language):
       return True, newest_ts
-    if not latest_report.llm_used:
-      return True, newest_ts
     return False, newest_ts
+
+  @staticmethod
+  def _language_refresh_needed(profile: UserProfile, language: str) -> bool:
+    if profile.sleep_insight is None or profile.sleep_insight.language != language:
+      return True
+    if profile.bedtime_advice is None or profile.bedtime_advice.language != language:
+      return True
+    reports = profile.analysis_reports or {}
+    return any(
+      not any(
+        report.language == language and (report.start_date, report.end_date, report.date) == (start, end, date)
+        for report in reports.get(request_type, [])
+      )
+      for request_type, start, end, date, _ in AnalysisContentService._analysis_specs(
+        profile.last_request_timezone, profile,
+      )
+    )
 
   async def _maybe_schedule_llm_update(
     self,
@@ -671,20 +691,30 @@ class UserServer:
         auto_needed = False
 
     # 睡前建议独立按七天检查；即使本次没有新的睡眠夜晚，也可单独调度。
-    run_advice = bool(profile is not None and bedtime_advice_due(profile, language=_profile_language(profile))
-                      and getattr(self, "llm", None) and self.llm.enabled)
+    llm = getattr(self, "llm", None)
+    run_advice = bool(profile is not None and llm is not None and (
+      bedtime_advice_due(profile, language=_profile_language(profile))
+      or bedtime_advice_data_stale(profile, int(time.time()))
+      or (llm.enabled and decide_weekly_sleep_copy(profile, int(time.time())) is not None)
+    ))
+    language_changed = getattr(profile, "_account_language_changed", False)
     feedback_due = (skip_reco is None and Config.ENABLE_SLEEP_RECO
                     and short_play_refresh_due(profile, int(time.time())))
     run_reco = skip_reco is False or (skip_reco is None and (auto_needed or feedback_due))
-    run_analysis = skip_analysis is False or (auto_needed and skip_analysis is not True)
+    run_analysis = language_changed or skip_analysis is False or (auto_needed and skip_analysis is not True)
     if not (run_reco or run_analysis or run_advice):
       return
 
-    forced = skip_reco is False or skip_analysis is False
+    forced = language_changed or skip_reco is False or skip_analysis is False
     delay = 0 if forced or (run_advice and not auto_needed and not feedback_due) else Config.LLM_ANALYSIS_DEBOUNCE_SECONDS
     if auto_needed and newest_ts is not None:
       self._llm_last_attempt[uid] = newest_ts
-    await self._schedule_llm_update_if_needed(uid, not run_reco, not run_analysis, delay=delay)
+    options = {}
+    if run_advice and not run_reco and (not run_analysis or not Config.ENABLE_LLM):
+      options["advice_only"] = True
+    if language_changed:
+      options["bypass_cooldown"] = True
+    await self._schedule_llm_update_if_needed(uid, not run_reco, not run_analysis, delay=delay, **options)
 
   async def _schedule_llm_update_if_needed(
     self,
@@ -692,13 +722,16 @@ class UserServer:
     skip_sleep_scenarios_reco_update: bool = False,
     skip_sleep_analysis_update: bool = False,
     delay: float = 0,
+    *,
+    advice_only: bool = False,
+    bypass_cooldown: bool = False,
   ) -> None:
     """Schedule a background LLM update for uid unless one ran recently or is pending."""
     skip_sleep_scenarios_reco_update = (
       skip_sleep_scenarios_reco_update or not Config.ENABLE_SLEEP_RECO
     )
     skip_sleep_analysis_update = skip_sleep_analysis_update or not Config.ENABLE_LLM
-    if skip_sleep_scenarios_reco_update and skip_sleep_analysis_update:
+    if skip_sleep_scenarios_reco_update and skip_sleep_analysis_update and not advice_only:
       return
     async with self._llm_tracker_lock:
       pending = self._llm_pending.get(uid)
@@ -707,7 +740,7 @@ class UserServer:
         return
       now = time.monotonic()
       last = self._llm_update_tracker.get(uid)
-      if last is not None and now - last < Config.LLM_UPDATE_COOLDOWN_SECONDS:
+      if not bypass_cooldown and last is not None and now - last < Config.LLM_UPDATE_COOLDOWN_SECONDS:
         logging.info("skip background llm update for uid=%s (last %.1fs ago)", uid, now - last)
         return
       self._llm_update_tracker[uid] = now
@@ -830,6 +863,8 @@ class UserServer:
     try:
       body = await request.json()
       req = AnalysisRequest.model_validate(body)
+      requested_language = (req.data.language or "").strip() if "language" in req.data.model_fields_set else ""
+      display_language = normalize_language(requested_language) if requested_language else None
       uid = self._parse_for_uid(req.data)
       if uid is None:
         return _respond(InvalidOrExpiredTokenResp(), status=401)
@@ -843,8 +878,9 @@ class UserServer:
       # data and recommendation outputs are not read from split storage.
       profile = await self._run_query(
         self.user_serv.get_profile_and_note_request_meta,
-        uid, req.data.timezone, req.data.language, request_type=req.request_type,
+        uid, req.data.timezone, display_language, request_type=req.request_type,
       )
+      req.data.language = display_language or _profile_language(profile)
 
       # 零睡眠记录用户：读路径即时补齐兜底建议（模板，无 LLM 成本），
       # 首次请求就能见到内容；有真实数据后由后台 LLM 更新自然替换（兜底 llm_used=False）
@@ -864,6 +900,11 @@ class UserServer:
           self.user_serv.mark_analysis_pending, uid, newest_ts, int(time.time()),
         )
         await self._schedule_llm_update_if_needed(uid, delay=0)
+      elif profile is not None and getattr(self, "llm", None) and (
+        bedtime_advice_data_stale(profile, int(time.time()))
+        or (self.llm.enabled and decide_weekly_sleep_copy(profile, int(time.time())) is not None)
+      ):
+        await self._schedule_llm_update_if_needed(uid, True, True, advice_only=True)
 
       # LLM 文案全部来自 update_profile 时异步生成、按日/周/月序列存储的报告，
       # 请求时纯查库，不再同步调用 LLM；未命中则只回数值骨架（文案为空/默认）
@@ -871,18 +912,19 @@ class UserServer:
         profile, req.request_type, req.data.date, req.data.start_date, req.data.end_date,
       )
       if report is not None and (report.language or "en") != (req.data.language or "en"):
-        # 文本返回约定：文案必须按 data.language 返回。语言不匹配的库存报告不合并
-        # （回退骨架/客户端本地默认），并按新语言触发后台重生成
+        # 一次展示请求可以换语言，库存报告仍按账号偏好生成。
         logging.info(
           "skip report merge: language mismatch report=%s req=%s rt=%s uid=%s",
           report.language, req.data.language, req.request_type, uid,
         )
         report = None
-        await self._schedule_llm_update_if_needed(uid, delay=0)
-      if report and req.request_type not in {"analysis_explore", "analysis_sleep_week", "analysis_sleep_month"}:
+      if req.request_type not in {"analysis_explore", "analysis_sleep_week", "analysis_sleep_month"}:
         # Explore/周/月已在 builder 按实际窗口合并白名单文案，避免旧窗口文案或数值覆盖。
         # 只合并客户端请求的模块，保持 modules 分字段查询语义不被库存报告击穿
-        updates = analysis_builders.report_text_updates(req.request_type, report.modules)
+        modules = report.modules if report else {}
+        if report is None and profile is not None and not profile.sleep_data:
+          modules = fallback_modules_for(req.request_type, profile, req.data.language)
+        updates = analysis_builders.report_text_updates(req.request_type, modules)
         if req.data.modules:
           updates = {k: v for k, v in updates.items() if k in req.data.modules}
         deep_merge(response_data, updates)
@@ -894,6 +936,13 @@ class UserServer:
           response_data, req.request_type, profile,
           analysis_builders._req_tzinfo(req.data, profile), req.data.language,
         )
+
+      weekly_text = (response_data.get("sleep_trends") or {}).get("description") if req.request_type == "analysis_sleep_week" else None
+      has_weekly_copy = bool(profile and weekly_text and any(
+        item.summary == weekly_text for item in profile.weekly_sleep_copy
+      ))
+      if profile is not None and (report is None or not report.llm_used) and not has_weekly_copy:
+        apply_analysis_copy(uid, profile, req.request_type, req.data.language, response_data, now=int(time.time()))
 
       resp = AnalysisResponse(code=0, msg="success", request_type=req.request_type, data=response_data)
       return _respond(resp)
@@ -1588,7 +1637,7 @@ class UserServer:
     while True:
       await asyncio.sleep(Config.LLM_ANALYSIS_QUEUE_POLL_SECONDS)
       try:
-        if not Config.LLM_ANALYSIS_AUTO_TRIGGER or not self.llm or not self.llm.enabled:
+        if not Config.ENABLE_LLM or not self.llm or not self.llm.enabled:
           continue
         jobs = await self._run_query(
           self.user_serv.list_due_analysis_pending,
@@ -1599,7 +1648,18 @@ class UserServer:
           job_ts = int(job.get("sleep_timestamp") or 0)
           if not uid:
             continue
+          language = job.get("language")
+          if not language and not Config.LLM_ANALYSIS_AUTO_TRIGGER:
+            continue
           profile = await self._run_query(self.user_serv.get_profile, uid)
+          if language:
+            if profile is None or _profile_language(profile) != language or not self._language_refresh_needed(profile, language):
+              await self._run_update(
+                self.user_serv.clear_analysis_pending, uid, job_ts, language, job.get("profile_revision"),
+              )
+            else:
+              await self._schedule_llm_update_if_needed(uid, True, False, delay=0)
+            continue
           needed, newest_ts = self._analysis_needed(profile)
           if not needed:
             await self._run_update(self.user_serv.clear_analysis_pending, uid, job_ts)

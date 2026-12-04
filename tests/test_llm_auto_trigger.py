@@ -16,7 +16,7 @@ import time
 import pytest
 
 from config import Config
-from user_profile import AnalysisTextReport, BedtimeAdvice, SleepResult, UserProfile
+from user_profile import AnalysisTextReport, BedtimeAdvice, Profile, SleepResult, UserProfile
 from user_server import UserServer, UserProfileServ
 from analysis_content import explore_input_fingerprint
 
@@ -40,6 +40,8 @@ def _fresh_advice(profile: UserProfile) -> UserProfile:
 
 def _server() -> UserServer:
   server = UserServer.__new__(UserServer)
+  server._query_executor = None
+  server._update_executor = None
   server.server_semaphore = asyncio.Semaphore(1)
   server._llm_tracker_lock = asyncio.Lock()
   server._llm_update_tracker = {}
@@ -315,10 +317,10 @@ async def test_update_profile_marks_activity_on_plays_batch(monkeypatch, recorde
 
   class FakeUserServ:
     def update_profile_basic(self, uid, new_profile, health_schema_version=None, timezone=None, language=None):
-      return True
-
-    def get_profile(self, uid):
       return merged
+
+    def mark_analysis_pending(self, uid, sleep_timestamp, due_at):
+      pass
 
   server.user_serv = FakeUserServ()
 
@@ -353,10 +355,10 @@ async def test_update_profile_without_plays_stays_inactive(monkeypatch, recorder
 
   class FakeUserServ:
     def update_profile_basic(self, uid, new_profile, health_schema_version=None, timezone=None, language=None):
-      return True
-
-    def get_profile(self, uid):
       return merged
+
+    def mark_analysis_pending(self, uid, sleep_timestamp, due_at):
+      pass
 
   server.user_serv = FakeUserServ()
 
@@ -417,13 +419,11 @@ def test_note_request_meta_no_change_no_write():
   serv = _serv()
   profile = UserProfile(uid_emb=[], last_request_timezone="UTC", last_request_language="en")
   saved = []
-  serv.get_profile = lambda uid: profile
+  serv.get_profile = lambda uid, parts=None: profile
   serv.save_profile = lambda uid, p: saved.append(uid)
   serv.note_request_meta("u1", "UTC", "en")
   assert saved == []  # 无变化不落盘
-  serv.note_request_meta("u1", "Asia/Shanghai", None)  # fill_only 默认 True 但旧值是 UTC？
-  # UTC 是"缺省语义"，显式换时区仍应覆盖——fill_only 只挡 None/缺省，挡不住不同值
-  # 这里 Asia/Shanghai != UTC 且非 fill_only 语义冲突：fill_only=True 时只在缺省时写
+  serv.note_request_meta("u1", "Asia/Shanghai", None)  # fill_only 保留已记录的 UTC
   assert saved == []
 
 
@@ -446,7 +446,8 @@ def test_insight_regenerates_when_new_night_arrived(monkeypatch):
   profile = UserProfile(
     uid_emb=[],
     sleep_data=[SleepResult(timestamp=now - 3600, sleep_quality=80.0)],  # 1h 前醒的
-    last_request_language="zh-Hans",
+    profile=Profile(language="zh-Hans"),
+    last_request_language="en",
   )
   from user_profile import SleepInsightReport
   profile.sleep_insight = SleepInsightReport(
@@ -503,48 +504,29 @@ def test_insight_reused_when_no_new_night(monkeypatch):
   assert result.greeting.title == "Fresh"
 
 
-# ── 文案语言优先级链：请求信封 last_request_language → Profile.language → en ──
+# ── 文案语言使用账号偏好 ─────────────────────────────────────
 
-def test_profile_language_prefers_request_envelope():
+def test_profile_language_prefers_account_setting():
   from analysis_content import _profile_language
-  from user_profile import Profile
-  # 请求信封语言（App 当前界面语言，v2 必填）优先；Profile.language 可能是没碰过的
-  # 默认值 "zh-CN"，不能压住真实界面语言
-  p = UserProfile(uid_emb=[], profile=Profile(language="zh-CN"), last_request_language="en")
-  assert _profile_language(p) == "en"
-  # 信封缺失 → Profile.language 作参考位（zh-TW 归一化为 LLM 层认的 zh-Hant）
-  p = UserProfile(uid_emb=[], profile=Profile(language="zh-TW"))
-  assert _profile_language(p) == "zh-Hant"
-  # 英文
-  p = UserProfile(uid_emb=[], profile=Profile(language="en"))
-  assert _profile_language(p) == "en"
+
+  profile = UserProfile(profile=Profile(language="zh-Hans"), last_request_language="en")
+  assert _profile_language(profile) == "zh-Hans"
+  profile.profile.language = "en-US"
+  assert _profile_language(profile) == "en"
+  profile.profile.language = "zh-TW"
+  assert _profile_language(profile) == "zh-Hans"
 
 
-def test_profile_language_falls_back_to_request_language():
+@pytest.mark.parametrize("language", [None, "", "zh-CN", "ja"])
+def test_unset_or_unsupported_account_language_defaults_to_english(language):
   from analysis_content import _profile_language
-  from user_profile import Profile
-  # Profile.language 空串 → 看请求语言
-  p = UserProfile(uid_emb=[], profile=Profile(language=""), last_request_language="ja")
-  assert _profile_language(p) == "ja"
-  # 无 Profile → 看请求语言
-  p = UserProfile(uid_emb=[], last_request_language="zh-Hans")
-  assert _profile_language(p) == "zh-Hans"
-  # 都没有 → en
-  assert _profile_language(UserProfile(uid_emb=[])) == "en"
+
+  profile = UserProfile(profile=Profile(language=language), last_request_language="zh-Hans")
+  assert _profile_language(profile) == "en"
 
 
-def test_profile_language_unrecognized_falls_through():
-  from analysis_content import _profile_language
-  from user_profile import Profile
-  # 归一化不了的值不猜，继续往后兜底（防止 "xx" 静默变英文又挡住请求语言）
-  p = UserProfile(uid_emb=[], profile=Profile(language="klingon"), last_request_language="fr")
-  assert _profile_language(p) == "fr"
-  p = UserProfile(uid_emb=[], profile=Profile(language="klingon"))
-  assert _profile_language(p) == "en"
-
-
-def test_insight_language_prefers_request_envelope(monkeypatch):
-  """calc_sleep_insight 端到端：请求信封语言覆盖 Profile.language。"""
+def test_insight_language_ignores_request_environment(monkeypatch):
+  """生成洞察时，最近一次请求语言不会覆盖账号偏好。"""
   serv = _serv()
   from llm import SleepAnalysisLLM
   serv.llm = SleepAnalysisLLM.__new__(SleepAnalysisLLM)
@@ -553,8 +535,8 @@ def test_insight_language_prefers_request_envelope(monkeypatch):
   from user_profile import Profile
   profile = UserProfile(
     uid_emb=[],
-    profile=Profile(language="zh-CN"),          # 资料字段（可能是默认值）
-    last_request_language="en",                  # 最近一次请求信封是英文 → 以此为准
+    profile=Profile(language="zh-Hans"),
+    last_request_language="en",
     sleep_data=[SleepResult(timestamp=int(time.time()) - 3600, sleep_quality=80.0)],
   )
 
@@ -568,8 +550,8 @@ def test_insight_language_prefers_request_envelope(monkeypatch):
   monkeypatch.setattr(serv.llm, "enabled", True)
 
   result = serv.calc_sleep_insight("u1", profile)
-  assert captured["language"] == "en"
-  assert result.language == "en"
+  assert captured["language"] == "zh-Hans"
+  assert result.language == "zh-Hans"
 
 
 # ── 兜底扫描 ─────────────────────────────────────────────────────
@@ -585,27 +567,26 @@ async def test_sweeper_catches_up_uid_with_unanalyzed_night(monkeypatch):
   profile = UserProfile(uid_emb=[], sleep_data=[_night("2026-08-16")], last_request_timezone="UTC")
 
   class FakeUserServ:
-    def list_uids(self):
-      return ["u1", "u2"]
+    def list_due_analysis_pending(self, now, limit):
+      return [{"uid": "u1", "sleep_timestamp": profile.sleep_data[0].timestamp}]
 
     def get_profile(self, uid):
-      return profile if uid == "u1" else UserProfile(uid_emb=[])  # u2 无数据
-
-    def _resolve_tz(self, tz):
-      return UserProfileServ._resolve_tz(tz)
+      assert uid == "u1"
+      return profile
 
   server.user_serv = FakeUserServ()
-  server._activity["u1"] = time.time()  # u1 活跃；u2 不活跃但本来也没数据
+  server._activity["u1"] = time.time()
 
   caught = []
 
-  async def fake_maybe(uid, prof, skip_reco, skip_analysis):
+  async def fake_schedule(uid, skip_reco, skip_analysis, delay):
     caught.append(uid)
     raise asyncio.CancelledError  # 扫到第一个就打断循环
 
-  monkeypatch.setattr(server, "_maybe_schedule_llm_update", fake_maybe)
+  monkeypatch.setattr(server, "_schedule_llm_update_if_needed", fake_schedule)
+  monkeypatch.setattr(Config, "ENABLE_LLM", True)
   monkeypatch.setattr(Config, "LLM_ANALYSIS_AUTO_TRIGGER", True)
-  monkeypatch.setattr(Config, "LLM_ANALYSIS_SWEEP_SECONDS", 0)
+  monkeypatch.setattr(Config, "LLM_ANALYSIS_QUEUE_POLL_SECONDS", 0)
 
   with pytest.raises(asyncio.CancelledError):
     await server._analysis_sweeper()

@@ -20,7 +20,7 @@ V4_GROUPS = {
     "internal:reco_details": ("sop_recommendation_details",),
     "recommendation:current": ("sleep_scenarios_reco", "standard_sop_reco"),
     "analysis:insight": ("sleep_insight",),
-    "analysis:content": ("bedtime_advice", "analysis_reports"),
+    "analysis:content": ("bedtime_advice", "analysis_reports", "weekly_sleep_copy"),
     "engagement:popup": ("popup_states", "inbox_messages"),
     "engagement:survey": ("survey_submissions",),
     "engagement:footprint": ("footprint_days",),
@@ -319,7 +319,7 @@ class ProfileRepository:
             self._write(uid, parts, revision, meta)
         return "migrated" if not dry_run else "would_migrate"
 
-    def _write(self, uid, changes, revision, old_meta):
+    def _write(self, uid, changes, revision, old_meta, *, pending_analysis=None):
         meta = copy.deepcopy(old_meta) if old_meta else {
             "schema_version": self.SCHEMA, "migration_complete": True,
             "part_revisions": {},
@@ -335,6 +335,10 @@ class ProfileRepository:
         values[key(uid, "meta")] = meta
         values[self.REVISION_PREFIX + uid.encode()] = revision
         values[self.USER_PREFIX + encoded_uid(uid).encode()] = uid
+        if pending_analysis is not None:
+            values[self.service.ANALYSIS_PENDING_KEY_PREFIX.encode() + uid.encode()] = {
+                **pending_analysis, "profile_revision": revision,
+            }
         old_parts = (V2_PARTS if old_meta and old_meta["schema_version"] == 2 else
                      V3_PARTS if old_meta and old_meta["schema_version"] == 3 else
                      V4_PARTS if old_meta and old_meta["schema_version"] == 4 else
@@ -343,7 +347,7 @@ class ProfileRepository:
                    for part in old_parts - PARTS]
         self._batch(values, deletions=retired)
 
-    def save(self, uid, data, parts=None):
+    def save(self, uid, data, parts=None, *, pending_analysis=None):
         """Patch loaded parts, preserving every other part; increment old API revision."""
         selected = PARTS if parts is None else frozenset(parts)
         if not selected <= PARTS:
@@ -377,7 +381,7 @@ class ProfileRepository:
                 changes = {p: incoming[p] for p in selected
                            if self._get(reader, key(uid, p)) != incoming[p]}
         revision = int(old_revision or 0) + 1
-        self._write(uid, changes, revision, meta)
+        self._write(uid, changes, revision, meta, pending_analysis=pending_analysis)
         return revision
 
     def list_uids(self):

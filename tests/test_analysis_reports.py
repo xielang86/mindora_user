@@ -13,11 +13,11 @@ from __future__ import annotations
 import datetime
 import json
 import time
-import types
 import pytest
 
 from user_profile import (
     UserProfile,
+    SleepElement,
     SleepResult,
     SleepInsightReport,
     AnalysisTextReport,
@@ -228,17 +228,17 @@ class TestLLMDispatch:
 
 # --- /analysis endpoint stored-report tests ----------------------------------
 
-from aiohttp import web
 from aiohttp.test_utils import TestServer, TestClient
 import user_server as us
 
 
 def _make_test_profile():
+    timestamp = int(time.time())
     return UserProfile(
         basic_info={"name": "alice"},
         sleep_data=[
             SleepResult(
-                timestamp=int(time.time()),
+                timestamp=timestamp,
                 sleep_quality=85.0,
                 soe=78.0,
                 first_sleep_time="23:10",
@@ -246,70 +246,26 @@ def _make_test_profile():
                 rr_before_sleep=14,
                 avg_heart_rate=60,
                 hrv=42,
+                sleep_status=[SleepElement(start_time=timestamp - 420 * 60, duration=420, sleep_type="core")],
             )
         ],
         profile=None,
     )
 
 
-def _build_analysis_app(stored_reports=None, profile=None):
-    """Build a minimal aiohttp app wired to the real analysis handler.
+def _build_analysis_app(server, stored_reports=None, profile=None):
+    from analysis_content import explore_input_fingerprint
+    from sleep_score_cache import refresh_score_cache
 
-    stored_reports: dict[request_type, list[AnalysisTextReport]] 注入 profile.analysis_reports。
-    """
     profile = profile or _make_test_profile()
-    if stored_reports:
-        for key, reports in stored_reports.items():
-            profile.analysis_reports[key] = reports
-            from analysis_content import explore_input_fingerprint
-            for report in reports:
-                report.input_fingerprint = explore_input_fingerprint(profile, report.language)
-
-    class FakeUserServ:
-        def get_profile(self, uid):
-            return profile if uid == "test_uid" else None
-
-        def note_request_meta(self, uid, timezone, language, fill_only=True):
-            return None
-
-    class FakeSrv:
-        def __init__(self):
-            self.user_serv = FakeUserServ()
-            self._activity = {}
-            self._llm_last_attempt = {}
-            self.scheduled = []
-
-        def _parse_for_uid(self, data):
-            return data.uid if data.uid else None
-
-        def get_overall_score(self, profile):
-            return 85.0
-
-        def _build_analysis_data(self, req, profile):
-            from analysis_builders import build_explore, build_sleep_week, build_sleep_month
-            builders = {"analysis_explore": build_explore, "analysis_sleep_week": build_sleep_week,
-                        "analysis_sleep_month": build_sleep_month}
-            if req.request_type in builders:
-                return builders[req.request_type](req.data, profile)
-            return {}
-
-        def _mark_activity(self, uid):
-            self._activity[uid] = time.time()
-
-        def _analysis_needed(self, prof):
-            return False, None  # 测试画像无新夜晚，不触发懒生成
-
-        async def _schedule_llm_update_if_needed(self, uid, skip_reco=False, skip_analysis=False, delay=0):
-            self.scheduled.append(uid)
-
-    srv = FakeSrv()
-    srv.handle_analysis_http = types.MethodType(
-        us.UserServer.handle_analysis_http, srv,
-    )
-
-    app = web.Application()
-    app.router.add_post("/analysis", srv.handle_analysis_http)
-    return app
+    profile.last_request_timezone = "UTC"
+    refresh_score_cache(profile)
+    for key, reports in (stored_reports or {}).items():
+        profile.analysis_reports[key] = reports
+        for report in reports:
+            report.input_fingerprint = explore_input_fingerprint(profile, report.language)
+    server.user_serv.save_profile("test_uid", profile)
+    return server.app
 
 
 def _analysis_body(**overrides):
@@ -336,9 +292,9 @@ class TestAnalysisStoredReports:
     """Verify /analysis serves LLM text from stored analysis_reports (no sync LLM)."""
 
     @pytest.mark.asyncio
-    async def test_stored_report_text_returned(self):
-        today = datetime.date.today().isoformat()
-        app = _build_analysis_app(stored_reports={
+    async def test_stored_report_text_returned(self, profile_http_server):
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        app = _build_analysis_app(profile_http_server, stored_reports={
             "analysis_overview": [_overview_report("Stored Title", today)],
         })
         async with TestClient(TestServer(app)) as client:
@@ -349,21 +305,21 @@ class TestAnalysisStoredReports:
             assert data["data"]["sleep_insight"]["description"] == "Stored insight."
 
     @pytest.mark.asyncio
-    async def test_no_report_returns_skeleton_only(self):
-        app = _build_analysis_app(stored_reports={})
+    async def test_no_report_returns_rule_insight(self, profile_http_server):
+        app = _build_analysis_app(profile_http_server, stored_reports={})
         async with TestClient(TestServer(app)) as client:
             resp = await client.post("/analysis", json=_analysis_body())
             assert resp.status == 200
             data = await resp.json()
-            assert "sleep_insight" not in data["data"]
+            assert data["data"]["sleep_insight"]["description"]
 
     @pytest.mark.asyncio
-    async def test_past_date_without_report_falls_back_gracefully(self):
-        today = datetime.date.today().isoformat()
-        app = _build_analysis_app(stored_reports={
+    async def test_past_date_without_report_falls_back_gracefully(self, profile_http_server):
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        app = _build_analysis_app(profile_http_server, stored_reports={
             "analysis_overview": [_overview_report("Stored Title", today)],
         })
-        # 请求历史日期，库里没有该日报告 → 返回骨架（不含库存文案）
+        # 请求缺失的历史报告，首页回退到最近有效夜的规则文案。
         body = _analysis_body(data={
             "uid": "test_uid", "language": "en", "modules": [],
             "date": "2020-01-01",
@@ -372,12 +328,15 @@ class TestAnalysisStoredReports:
             resp = await client.post("/analysis", json=body)
             assert resp.status == 200
             data = await resp.json()
-            assert "sleep_insight" not in data["data"]
+            insight = data["data"]["sleep_insight"]
+            assert insight["date"] == today
+            assert insight["description"]
+            assert insight["title"] != "Stored Title"
 
     @pytest.mark.asyncio
-    async def test_modules_filter_not_broken_by_stored_report(self):
+    async def test_modules_filter_not_broken_by_stored_report(self, profile_http_server):
         """分字段查询：库存报告含有多模块时，只返回请求的模块。"""
-        today = datetime.date.today().isoformat()
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
         report = AnalysisTextReport(
             request_type="analysis_explore",
             date=today,
@@ -387,7 +346,7 @@ class TestAnalysisStoredReports:
                 "sleep_advice": {"description": "keep bedtime"},
             },
         )
-        app = _build_analysis_app(stored_reports={"analysis_explore": [report]})
+        app = _build_analysis_app(profile_http_server, stored_reports={"analysis_explore": [report]})
         body = {
             "request_type": "analysis_explore",
             "version": "1.0",
@@ -486,13 +445,12 @@ class TestDayReportNightAlignedFallback:
         assert report is not None
         assert report.modules["sleep_scenarios"]["description"] == "D"
 
-    def test_stale_night_and_report_still_merged(self):
-        """有效时间锚定：最新一夜与报告都在 7 天外（停戴超期）→ 锚定最后一夜，
-        报告与最新夜同晚、相对 anchor 新鲜 → 合并。"""
+    def test_stale_model_copy_returns_to_rule_text(self):
         profile = self._profile(night_days_ago=16, report_days_ago=16)
-        report = self._find(profile, self._date(0))
-        assert report is not None
-        assert report.modules["sleep_scenarios"]["description"] == "D"
+        assert self._find(profile, self._date(0)) is None
+        assert profile.analysis_reports["analysis_sleep_day"][0].llm_used
+        profile.analysis_reports["analysis_sleep_day"][0].llm_used = False
+        assert self._find(profile, self._date(0)) is not None
 
     def test_newer_night_without_report_still_rejected(self):
         """新夜晚（1 天前）还没有报告（最新报告 2 天前）→ 不合并，交给懒触发生成。"""
@@ -504,10 +462,9 @@ class TestDayReportNightAlignedFallback:
         profile = self._profile(night_days_ago=1, report_days_ago=1, llm_used=False)
         assert self._find(profile, self._date(0)) is not None
 
-    def test_stale_exact_match_still_returned(self):
-        """有效时间锚定：app 请求 10 天前的日期，报告与 anchor（最近有效夜）同晚 → 返回。"""
+    def test_stale_exact_match_does_not_reuse_model_copy(self):
         profile = self._profile(night_days_ago=10, report_days_ago=10)
-        assert self._find(profile, self._date(10)) is not None
+        assert self._find(profile, self._date(10)) is None
 
     def test_no_sleep_data_night_fallback_skipped(self):
         """无睡眠数据：夜晚对齐不适用，非当前周期仍落空。"""
@@ -667,19 +624,20 @@ class TestExploreInputCache:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_type,days", [("analysis_sleep_week", 7), ("analysis_sleep_month", 30)])
-async def test_period_http_merges_anchor_report_after_request_window_moves(request_type, days):
+async def test_period_http_merges_anchor_report_after_request_window_moves(request_type, days, profile_http_server):
     today = datetime.datetime.now(datetime.timezone.utc).date()
     end = today - datetime.timedelta(days=3)
     start = end - datetime.timedelta(days=days-1)
     ts = int(datetime.datetime.combine(end, datetime.time(12), tzinfo=datetime.timezone.utc).timestamp())
-    profile = UserProfile(sleep_data=[SleepResult(timestamp=ts, sleep_quality=80, onset=10)])
+    profile = UserProfile(sleep_data=[SleepResult(
+        timestamp=ts, sleep_quality=80, onset=10,
+        sleep_status=[SleepElement(start_time=ts - 420 * 60, duration=420, sleep_type="core")],
+    )])
     report = AnalysisTextReport(request_type=request_type, date=end.isoformat(),
         start_date=start.isoformat(), end_date=end.isoformat(), language="en", generated_at=ts,
         modules={"sleep_trends": {"body": "Stored", "description": "Period prose", "score_series": []},
                  "score_summary": {"score": 999}})
-    from analysis_content import explore_input_fingerprint
-    report.input_fingerprint = explore_input_fingerprint(profile, "en")
-    app = _build_analysis_app({request_type: [report]}, profile=profile)
+    app = _build_analysis_app(profile_http_server, {request_type: [report]}, profile=profile)
     body = {"request_type": request_type, "version": "1.0", "timestamp": int(time.time()),
             "data": {"uid": "test_uid", "language": "en", "timezone": "UTC",
                      "start_date": (today-datetime.timedelta(days=days-1)).isoformat(),
@@ -689,7 +647,9 @@ async def test_period_http_merges_anchor_report_after_request_window_moves(reque
         assert resp.status == 200
         data = (await resp.json())["data"]
     assert set(data) == {"sleep_trends"}
-    assert data["sleep_trends"]["description"] == "Period prose"
+    assert "Period prose" in data["sleep_trends"]["description"]
     assert data["sleep_trends"]["start_date"] == start.isoformat()
     if days == 30:
-                assert data["sleep_trends"]["score_series"][0]["score"] == 80
+        from sleep_score_cache import cached_daily_score
+        expected = cached_daily_score(profile.sleep_data[0], profile, tz=datetime.timezone.utc)
+        assert data["sleep_trends"]["score_series"] == [{"date": end.isoformat(), **expected}]

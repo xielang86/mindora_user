@@ -180,18 +180,14 @@ def _hhmm(ts: int, tz: datetime.tzinfo) -> str:
 
 
 def _score_sleep_onset_efficiency(onset_min: Optional[float]) -> Optional[float]:
-  """Convert sleep-onset minutes to the product SOE score using piecewise lines."""
-  if onset_min is None:
+  """Interpolate the product SOL subscore, with a floor at 120 minutes."""
+  if onset_min is None or not math.isfinite(onset_min) or onset_min < 0:
     return None
-  if onset_min <= 7:
-    return 100.0
-  if onset_min <= 40:
-    return round(100.0 + (onset_min - 7) * (60.0 - 100.0) / (40.0 - 7), 1)
-  if onset_min <= 120:
-    return round(60.0 + (onset_min - 40) * (10.0 - 60.0) / (120.0 - 40), 1)
-  if onset_min <= 240:
-    return round(10.0 + (onset_min - 120) * (1.0 - 10.0) / (240.0 - 120), 1)
-  return 1.0
+  points = ((0, 100), (15, 80), (30, 60), (60, 30), (120, 0))
+  for (start, high), (end, low) in zip(points, points[1:]):
+    if onset_min <= end:
+      return round(high + (low - high) * (onset_min - start) / (end - start), 1)
+  return 0.0
 
 
 def resolve_sleep_onset(record: SleepResult) -> Optional[float]:
@@ -254,7 +250,7 @@ def _score_onset_with_stability(onset, intervals):
   significant = [(a,b) for a,b in wakes if b-a > 60]
   early = any(a-start < 300 for a,b in significant)
   penalty = min(50, 2*awake_minutes + 3*len(significant) + (5 if early else 0))
-  return round(max(1, base * (1-penalty/100)), 1)
+  return round(base * (1-penalty/100), 1)
 
 
 def resolve_sleep_onset_efficiency(record: SleepResult) -> Optional[float]:

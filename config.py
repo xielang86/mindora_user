@@ -169,8 +169,7 @@ class Config:
       "stability": {"weights": {"continuity": 0.50, "hr_stability": 0.25, "rr_stability": 0.25}},
       "label_bands": [[80, "excellent"], [60, "good"], [0, "fair"]],
       # 子分公式常量
-      "subscore_params": {"sol_full_min": 10, "sol_penalty_per_min": 2,
-                          "trend_dev_full_pct": 50, "stage_delta_full_pct": 100,
+      "subscore_params": {"trend_dev_full_pct": 50, "stage_delta_full_pct": 100,
                           "hr_range_full_pct": 50, "resp_var_full_pct": 50,
                           "awake_full_score_pct": 3, "awake_zero_score_pct": 97},
     },

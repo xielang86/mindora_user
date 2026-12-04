@@ -5,6 +5,7 @@ from pydantic import (
     BaseModel,
     EmailStr,
     Field,
+    PrivateAttr,
     model_validator,
     field_validator,
     ValidationError
@@ -58,7 +59,7 @@ class Profile(BaseModel):
   avatar_mime_type: Optional[str] = Field("image/jpeg", description="头像 MIME 类型")
   weight: Optional[float] = Field(None, description="体重，单位 kg")
   height: Optional[float] = Field(None, description="身高，单位 cm")
-  language: str = Field("zh-CN", description="语言")
+  language: Optional[str] = Field(None, description="账号语言，缺省由服务端使用英文")
   religion: Optional[str] = Field("", description="宗教信仰")
   coacher: Optional[str] = Field("", description="导师/风格偏好")
 
@@ -394,6 +395,7 @@ class SleepInsightReport(BaseModel):
   language: str = Field("en", description="文案语言代码")
   generated_at: Optional[int] = Field(None, description="生成时间戳（秒级）")
   llm_used: bool = Field(True, description="False 代表 LLM 未参与/生成失败")
+  llm_attempted_at: Optional[int] = Field(None, description="最近一次同语言润色尝试时间")
   input_fingerprint: Optional[str] = Field(None, description="生成文案时的输入数据与规则版本指纹；旧报告缺省为空")
   greeting: InsightModule = Field(
     default_factory=lambda: InsightModule(module_id=0),
@@ -426,6 +428,17 @@ class BedtimeAdvice(BaseModel):
   content: str = Field(..., description="睡前可执行建议")
   language: str = Field("en", description="建议语言代码")
   generated_at: int = Field(..., description="生成时间戳（秒级）")
+  llm_used: Optional[bool] = Field(None, description="旧建议未记录生成方式")
+
+
+class WeeklySleepCopy(BaseModel):
+  """One reserved automatic generation round and its displayable results."""
+  attempted_at: int
+  language: str
+  latest_night: int
+  summary_facts: str = ""
+  summary: str = ""
+  advice: str = ""
 
 
 BEDTIME_ADVICE_INTERVAL_SECONDS = 7 * 86400
@@ -453,6 +466,7 @@ class AnalysisTextReport(BaseModel):
   language: str = Field("en", description="文案语言代码")
   generated_at: int = Field(..., description="生成时间戳（秒级）")
   llm_used: bool = Field(True, description="False 代表 LLM 未参与/生成失败")
+  llm_attempted_at: Optional[int] = Field(None, description="最近一次同语言润色尝试时间")
   input_fingerprint: Optional[str] = Field(None, description="生成文案时的输入数据与规则版本指纹；旧报告缺省为空")
   modules: Dict[str, Any] = Field(default_factory=dict, description="接口文档响应结构的模块字典")
 
@@ -664,6 +678,7 @@ class SleepPlanSyncRequest(BaseModel):
 
 class UserProfile(BaseModel):
   """用户画像信息"""
+  _account_language_changed: bool = PrivateAttr(default=False)
   uid_emb: List[float] = Field(default_factory=list)
   basic_info: Optional[Dict[str, str]] = Field(default_factory=dict)
   long_term_profile: List[Tuple[str, float]] = Field(default_factory=list)
@@ -679,6 +694,7 @@ class UserProfile(BaseModel):
   # 洞察页 6 模块 LLM 分析结果（mindora_advice.md 模块0-5）
   sleep_insight: Optional[SleepInsightReport] = Field(None, description="洞察页6模块睡眠分析结果")
   bedtime_advice: Optional[BedtimeAdvice] = Field(None, description="LLM 生成的睡前建议；缺失或生成满七天后更新")
+  weekly_sleep_copy: List[WeeklySleepCopy] = Field(default_factory=list)
 
   # /analysis 文案报告序列（LLM 异步生成；日级保留30、周10、月12，见 ANALYSIS_REPORT_RETENTION）
   analysis_reports: Dict[str, List[AnalysisTextReport]] = Field(
@@ -793,7 +809,7 @@ class UserProfile(BaseModel):
 
   # 最近一次请求的客户端环境（每次 update_profile 显式携带时刷新）：
   # 每日 LLM 分析触发门的自然日口径用 last_request_timezone（缺省 UTC），
-  # sleep_insight/analysis_reports 文案语言用 last_request_language（缺省 en）
+  # last_request_language 只记录请求环境；生成文案用 profile.language。
   last_request_timezone: Optional[str] = Field(None, description="最近一次请求的客户端时区 ID，如 Asia/Shanghai")
   last_request_language: Optional[str] = Field(None, description="最近一次请求的界面语言，如 zh-Hans / en")
   last_request_at: Optional[int] = Field(None, description="最近一次带环境信息的请求时间戳（秒）")
@@ -829,7 +845,7 @@ class ProfileData(BaseModel):
     description="请求来源类型：query_profile 用 mindora=设备、ios/android=App、pc=完整调试；缺省兼容旧 App，按 App 处理",
   )
   user_profile: Optional[UserProfile] = Field(None, description="user profile")
-  language: Optional[str] = Field(None, description="界面语言，如 en、zh-Hans（健康同步 v2 必填）")
+  language: Optional[str] = Field(None, description="请求界面语言；账号未设语言时可用于初始化")
   timezone: Optional[str] = Field(None, description="客户端时区，如 Asia/Shanghai；健康数据按自然日归类的日界依据")
   health_schema_version: Optional[int] = Field(
     None,
@@ -918,7 +934,7 @@ class InvalidReqFormatResp(BaseResponse):
 class AnalysisData(BaseModel):
   uid: Optional[str] = Field(None, description="用户ID")
   jwt_token: Optional[str] = Field(None, description="JWT token")
-  language: str = Field("en", description="语言代码，如 zh-Hans / en / ja")
+  language: Optional[str] = Field("en", description="本次展示语言，如 zh-Hans / en，缺省使用账号语言")
   date: Optional[str] = Field(None, description="当前自然日 yyyy-MM-dd")
   timezone: str = Field("UTC", description="时区 ID，如 Asia/Shanghai")
   start_date: Optional[str] = Field(None, description="统计起始日期 yyyy-MM-dd")

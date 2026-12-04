@@ -27,10 +27,12 @@ try:
 except ImportError:
   plyvel = None
 
-from analysis_content import AnalysisContentService, _profile_language
+from analysis_content import AnalysisContentService, _profile_language, bedtime_advice_data_stale, decide_weekly_sleep_copy
 from analysis_score import SCORE_VERSION, daily_score
 from sleep_score_cache import refresh_score_cache, score_cache_ready, cached_daily_score
 from common import util
+from common.languages import normalize_language, stored_account_language
+from common.sleep_copy import WEEKLY_HISTORY_LIMIT
 from config import Config
 from engagement_service import EngagementService
 from profile_repository import ProfileRepository, PARTS, ANALYSIS_PARTS, ANALYSIS_PARTS_BY_TYPE
@@ -310,7 +312,7 @@ class UserProfileServ:
           )
           setattr(record, fname, values[:cap])
 
-  def save_profile(self, uid: str, profile: UserProfile):
+  def save_profile(self, uid: str, profile: UserProfile, *, pending_analysis: Optional[dict] = None):
     """将单个用户的画像写入持久化存储；落盘前 revision +1（query_revision 变更探测版本号）。"""
     with self.uid_lock(uid):
       # sleep_data 落盘不变式：按 timestamp 升序，[-1] 恒为最新一晚。
@@ -320,9 +322,13 @@ class UserProfileServ:
         profile.sleep_data.sort(key=lambda r: r.timestamp)
       self._cap_sleep_record_lists(profile)
       self._cap_engagement_containers(profile)
-      profile.revision = self.repository.save(
-        uid, self._profile_to_json_data(profile), getattr(profile, "_storage_parts", None),
-      )
+      data = self._profile_to_json_data(profile)
+      parts = getattr(profile, "_storage_parts", None)
+      if pending_analysis is None:
+        profile.revision = self.repository.save(uid, data, parts)
+      else:
+        with self.lock:  # Serialize the atomic save with regular pending-job updates.
+          profile.revision = self.repository.save(uid, data, parts, pending_analysis=pending_analysis)
 
   def get_revision(self, uid: str) -> int:
     """Read the compact revision key without constructing a UserProfile."""
@@ -382,12 +388,15 @@ class UserProfileServ:
 
   def mark_analysis_pending(self, uid: str, sleep_timestamp: int, due_at: int) -> None:
     """Persist one deduplicated analysis job per UID."""
-    self.put_global(self.ANALYSIS_PENDING_KEY_PREFIX + uid, {
-      "uid": uid,
-      "sleep_timestamp": int(sleep_timestamp),
-      "due_at": int(due_at),
-      "attempt": 0,
-    })
+    key = self.ANALYSIS_PENDING_KEY_PREFIX + uid
+    with self.lock:
+      job = {"uid": uid, "sleep_timestamp": int(sleep_timestamp), "due_at": int(due_at), "attempt": 0}
+      previous = self.get_global(key) or {}
+      if previous.get("language"):
+        job["language"] = previous["language"]
+        job["profile_revision"] = previous.get("profile_revision")
+        job["due_at"] = min(job["due_at"], previous["due_at"])
+      self.put_global(key, job)
 
   def list_due_analysis_pending(self, now: int, limit: int = 1000) -> list[dict]:
     """Return due jobs only; scans the pending prefix, never all user profiles."""
@@ -398,26 +407,21 @@ class UserProfileServ:
     due.sort(key=lambda item: int(item.get("due_at") or 0))
     return due[:max(1, limit)]
 
-  def clear_analysis_pending(self, uid: str, sleep_timestamp: Optional[int] = None) -> None:
-    """Clear a job unless it has already been replaced by a newer night."""
+  def clear_analysis_pending(self, uid: str, sleep_timestamp: Optional[int] = None,
+                             language: Optional[str] = None, profile_revision: Optional[int] = None) -> None:
+    """Clear a job only if its sleep night and language change still match."""
     key = self.ANALYSIS_PENDING_KEY_PREFIX + uid
     with self.lock:
-      if self.storage_mode == "leveldb":
-        raw = self.db.get(key.encode("utf-8"))
-        if raw is None:
-          return
-        current = json.loads(raw.decode("utf-8"))
-        if sleep_timestamp is not None and int(current.get("sleep_timestamp") or 0) != int(sleep_timestamp):
-          return
-        self.db.delete(key.encode("utf-8"))
-        return
-      current = self.text_profiles.get(key)
-      if current is None:
+      current = self.get_global(key)
+      if current is None or current.get("language") != language or current.get("profile_revision") != profile_revision:
         return
       if sleep_timestamp is not None and int(current.get("sleep_timestamp") or 0) != int(sleep_timestamp):
         return
-      self.text_profiles.pop(key, None)
-      self._flush_text_profiles_unlocked()
+      if self.storage_mode == "leveldb":
+        self.db.delete(key.encode("utf-8"))
+      else:
+        self.text_profiles.pop(key, None)
+        self._flush_text_profiles_unlocked()
 
   def _get_or_create_profile_unlocked(self, uid: str) -> UserProfile:
     """读取画像，不存在则返回一个新画像对象（调用方负责 save_profile）。"""
@@ -468,9 +472,7 @@ class UserProfileServ:
                          fill_only: bool = False) -> bool:
     """把请求携带的 timezone/language 记到画像上；返回是否有变化。
 
-    fill_only=True（/analysis 读路径）只补缺——AnalysisData 的 tz/lang 有默认值
-    （"UTC"/"en"），无法区分"客户端显式传 UTC"与"老客户端没传"，不能覆盖
-    update 路径记下的真实值。
+    fill_only=True（/analysis 读路径）只补缺，避免覆盖写请求记下的环境。
     """
     changed = False
     if timezone and (not fill_only or not profile.last_request_timezone) \
@@ -509,7 +511,8 @@ class UserProfileServ:
     metadata fill cannot overwrite a concurrent update for the same user.
     """
     with self.uid_lock(uid):
-      profile = self.get_profile(uid, ANALYSIS_PARTS_BY_TYPE.get(request_type, ANALYSIS_PARTS))
+      parts = ANALYSIS_PARTS_BY_TYPE.get(request_type, ANALYSIS_PARTS) | {"profile:details"}
+      profile = self.get_profile(uid, parts)
       if profile is None:
         return None
       changed = self._note_request_meta(profile, timezone, language, fill_only=fill_only)
@@ -1025,6 +1028,7 @@ class UserProfileServ:
   def _profile_for_log(profile: UserProfile) -> dict:
     """Return a compact dict for logging (large fields are summarized)."""
     data = profile.model_dump(mode="json", exclude_none=True)
+    data.pop("weekly_sleep_copy", None)
     if isinstance(data.get("behaviors"), dict):
       data["behaviors"] = {
         k: len(v) if isinstance(v, list) else v for k, v in data["behaviors"].items()
@@ -1063,7 +1067,8 @@ class UserProfileServ:
 
   # -------------------- 更新路径 --------------------
   @staticmethod
-  def _merge_personal_profile(old: Optional[Profile], new: Optional[Profile]) -> Optional[Profile]:
+  def _merge_personal_profile(old: Optional[Profile], new: Optional[Profile],
+                              language: Optional[str] = None) -> Optional[Profile]:
     """个人资料容器合并（个人资料同步约定.md §1）：
 
       - 键不出现（不在 model_fields_set）→ 保持原值
@@ -1074,11 +1079,15 @@ class UserProfileServ:
 
     old 为 None（新建画像）时以 Profile() 默认值为底，显式 null 落在默认值上。
     """
-    if new is None:
+    if new is None and language is None:
       return old
     merged = old.model_copy(deep=True) if old is not None else Profile()
+    if language is not None:
+      merged.language = language
+    if new is None:
+      return merged
     for fname in type(new).model_fields:
-      if fname not in new.model_fields_set:
+      if fname == "language" or fname not in new.model_fields_set:
         continue
       value = getattr(new, fname)
       if value is None:
@@ -1265,10 +1274,23 @@ class UserProfileServ:
     # 版本登记时区独立保存，切换请求时区不能把已迁移数据重新误认为 v1。
     if profile is not None and not profile.health_sync_timezone:
       profile.health_sync_timezone = profile.last_request_timezone or timezone or "UTC"
-    # 记录最近请求环境：每日 LLM 触发门的自然日口径 + 分析文案语言
-    self._note_request_meta(new_profile, timezone, language)
-    if profile is not None:
-      self._note_request_meta(profile, timezone, language)
+    # 独立处理账号语言和最近请求环境。
+    old_language = stored_account_language(profile)
+    details = new_profile.profile
+    explicit_language = (details.language or "").strip() if (
+      details is not None and "language" in details.model_fields_set
+    ) else ""
+    health_sync = health_schema_version is not None or bool(new_profile.sleep_data) or any(
+      samples and key in self.HEALTH_BEHAVIOR_KEYS for key, samples in (new_profile.behaviors or {}).items()
+    )
+    language_input = ""
+    if old_language is None:
+      language_input = explicit_language or (language or "").strip()
+    elif not health_sync:
+      language_input = explicit_language
+    selected_language = normalize_language(language_input) if language_input else None
+    merged_details = self._merge_personal_profile(profile.profile if profile else None, details, selected_language)
+    language_changed = selected_language is not None and selected_language != old_language
 
     if profile is None:
       # 新建画像：只采信客户端自有字段（与合并路径同一张白名单），其余一律取默认值。
@@ -1277,7 +1299,9 @@ class UserProfileServ:
       # 这一刻开放给客户端写入，且不过任何条数上限（sleep_plans 还能绕过额度与校验）。
       # revision 一律作废，从 0 起（save 时 +1 变 1）。
       new_profile = self._new_profile_from_client(new_profile)
-      new_profile.profile = self._merge_personal_profile(None, new_profile.profile)
+      new_profile.profile = merged_details
+      new_profile._account_language_changed = language_changed
+      self._note_request_meta(new_profile, timezone, language)
       self._apply_health_schema_update(new_profile, new_profile, health_schema_version, timezone, purge=False)
       self._synthesize_sleep_data(new_profile)
       self._update_mindora_record(new_profile)
@@ -1294,7 +1318,9 @@ class UserProfileServ:
         and self._accept_uid_emb(new_profile.uid_emb):
       profile.uid_emb = new_profile.uid_emb
 
-    profile.profile = self._merge_personal_profile(profile.profile, new_profile.profile)
+    profile.profile = merged_details
+    profile._account_language_changed = language_changed
+    self._note_request_meta(profile, timezone, language)
     # These are ranking inputs; sparse updates must preserve existing answers.
     for field in ("sleep_health", "sleep_mode"):
       if field in new_profile.model_fields_set:
@@ -1413,14 +1439,21 @@ class UserProfileServ:
     language: Optional[str] = None,
   ) -> Optional[UserProfile]:
     """Persist basic changes and return the saved profile for scheduling/response."""
-    if new_profile is None or uid is None or not isinstance(uid, str):
+    if uid is None or not isinstance(uid, str) or (new_profile is None and not (language or "").strip()):
       logging.error(f"invalid new profile {new_profile} or uid {uid}")
       return None
 
     with self.uid_lock(uid):
       profile = self.get_profile(uid)
-      profile = self._apply_basic_update(uid, new_profile, profile, health_schema_version, timezone, language)
-      self.save_profile(uid, profile)
+      profile = self._apply_basic_update(uid, new_profile or UserProfile(), profile, health_schema_version, timezone, language)
+      if profile._account_language_changed:
+        newest_sleep = max((int(night.timestamp or 0) for night in profile.sleep_data), default=0)
+        self.save_profile(uid, profile, pending_analysis={
+          "uid": uid, "sleep_timestamp": newest_sleep, "due_at": int(time.time()),
+          "attempt": 0, "language": _profile_language(profile),
+        })
+      else:
+        self.save_profile(uid, profile)
       logging.info("Profile basic updated uid=%s", uid)
       return profile
 
@@ -1448,6 +1481,13 @@ class UserProfileServ:
         return False
       old_profile = profile.model_copy(deep=True)
       llm_profile = profile.model_copy(deep=True)
+      weekly = None
+      if not force and getattr(self, "llm", None) and self.llm.enabled:
+        weekly = decide_weekly_sleep_copy(profile, int(time.time()))
+        if weekly is not None:
+          # Reserve the UID's window before contacting a provider.
+          profile.weekly_sleep_copy = [*profile.weekly_sleep_copy, weekly][-WEEKLY_HISTORY_LIMIT:]
+          self.save_profile(uid, profile)
 
     if skip_sleep_scenarios_reco_update:
       sleep_scenarios = None
@@ -1460,15 +1500,28 @@ class UserProfileServ:
       sleep_insight = None
       analysis_reports = None
     else:
-      sleep_insight = self.content.calc_sleep_insight(uid, llm_profile, force=force) if force else self.calc_sleep_insight(uid, llm_profile)
-      analysis_reports = self.content.calc_analysis_reports(uid, llm_profile, force=force) if force else self.calc_analysis_reports(uid, llm_profile)
-    bedtime_advice = self.content.calc_bedtime_advice(uid, llm_profile, force=force) if force else self.content.calc_bedtime_advice(uid, llm_profile)
+      if force:
+        sleep_insight = self.content.calc_sleep_insight(uid, llm_profile, force=True)
+        analysis_reports = self.content.calc_analysis_reports(uid, llm_profile, force=True)
+      else:
+        sleep_insight = self.content.calc_sleep_insight(uid, llm_profile, allow_online=False)
+        analysis_reports = self.content.calc_analysis_reports(uid, llm_profile, allow_online=False)
+    if force:
+      bedtime_advice = self.content.calc_bedtime_advice(uid, llm_profile, force=True)
+    else:
+      bedtime_advice = self.content.calc_bedtime_advice(
+        uid, llm_profile, allow_online=weekly is not None, weekly=weekly,
+      )
 
     with self.uid_lock(uid):
       profile = self.get_profile(uid)
       if profile is None:
         logging.warning(f"skip llm update: profile disappeared for uid={uid}")
         return False
+      if _profile_language(profile) != _profile_language(llm_profile):
+        # A new preference was saved while the model was running.
+        weekly = None
+        sleep_insight = analysis_reports = bedtime_advice = None
       if sleep_scenarios is not None:
         profile.sleep_scenarios_reco = sleep_scenarios
       if standard_sop is not None:
@@ -1481,7 +1534,15 @@ class UserProfileServ:
         profile.sleep_insight = sleep_insight
       if analysis_reports is not None:
         profile.analysis_reports = analysis_reports
-      if bedtime_advice is not None and (force or bedtime_advice_due(profile, language=_profile_language(profile))):
+        memory = (llm_profile.sleep_analysis or {}).get("insight_memory")
+        if memory is not None:
+          profile.sleep_analysis["insight_memory"] = memory
+      if weekly is not None and profile.weekly_sleep_copy and profile.weekly_sleep_copy[-1].attempted_at == weekly.attempted_at:
+        profile.weekly_sleep_copy[-1] = weekly
+      if bedtime_advice is not None and (
+        force or weekly is not None or bedtime_advice_due(profile, language=_profile_language(profile))
+        or bedtime_advice_data_stale(profile, int(time.time()))
+      ):
         profile.bedtime_advice = bedtime_advice
       self.save_profile(uid, profile)
       logging.info("Profile llm updated uid=%s", uid)

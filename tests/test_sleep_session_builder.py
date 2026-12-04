@@ -173,17 +173,16 @@ class TestOnset:
     assert row.bed_time == "22:50"
 
   def test_soe_piecewise_breakpoints(self):
-    assert _score_sleep_onset_efficiency(7) == 100.0
-    assert _score_sleep_onset_efficiency(40) == 60.0
-    assert _score_sleep_onset_efficiency(120) == 10.0
-    assert _score_sleep_onset_efficiency(240) == 1.0
+    for minutes, score in [(0, 100), (15, 80), (30, 60), (60, 30),
+                           (120, 0), (240, 0), (45, 45), (77, 21.5), (90, 15)]:
+      assert _score_sleep_onset_efficiency(minutes) == score
 
   def test_legacy_deep_first_record_resolves_soe_without_resynthesis(self):
     row = SleepResult(
       timestamp=_ts(100), sleep_quality=81.3, soe=None,
       sleep_status=[SleepElement(start_time=_ts(10), duration=60, sleep_type="deep")],
     )
-    assert resolve_sleep_onset_efficiency(row) == pytest.approx(96.4)
+    assert resolve_sleep_onset_efficiency(row) == pytest.approx(86.7)
 
 
 # ── 4. 派生得分与体征 ────────────────────────────────────────────────────────

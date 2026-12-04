@@ -22,10 +22,13 @@ from analysis_fallback import (
   build_fallback_insight,
   build_fallback_report,
 )
+from common.languages import account_language as _profile_language, normalize_language
+from common.sleep_copy import WEEK_SECONDS, recent_copy, variants
 from llm import extract_sleep_context
 from llm.analysis import polish_output_ok as _polish_output_ok
+from insight_rules_config import get_insight_rules
 from user_profile import (
-  UserProfile, SleepInsightReport, AnalysisTextReport, BedtimeAdvice, bedtime_advice_due,
+  UserProfile, SleepInsightReport, AnalysisTextReport, BedtimeAdvice, WeeklySleepCopy, bedtime_advice_due,
   ANALYSIS_REPORT_KEYS, ANALYSIS_REPORT_RETENTION,
   compute_recent_sleep_stats, active_sleep_plan,
 )
@@ -45,36 +48,51 @@ def _today_in_tz(tz_name: Optional[str]) -> datetime.date:
   return datetime.datetime.now(_resolve_tz(tz_name)).date()
 
 
-# LLM 层 _lang_instruction 认的语言码（llm/analysis.py）：zh-Hans/zh-Hant/en/ja/ko/de/fr/it/es/id
-_LANG_CANONICAL = {
-  "zh-hans": "zh-Hans", "zh-cn": "zh-Hans", "zh-sg": "zh-Hans", "zh": "zh-Hans",
-  "zh-hant": "zh-Hant", "zh-tw": "zh-Hant", "zh-hk": "zh-Hant", "zh-mo": "zh-Hant",
-  "en": "en", "ja": "ja", "ko": "ko", "de": "de", "fr": "fr",
-  "it": "it", "es": "es", "id": "id",
-}
+def _last_attempt(reports, language: str) -> int:
+  return max((r.llm_attempted_at or (r.generated_at if r.llm_used else 0) or 0
+              for r in reports if r and r.language == language), default=0)
 
 
-def _profile_language(profile: UserProfile) -> str:
-  """LLM 文案语言：以 last_request_language（请求信封 data.language，App 每次请求
-  显式上送的当前界面语言，健康同步 v2 必填）为单一事实源；没有再看 Profile 结构里的
-  language（用户资料显式设置；注意其默认值 "zh-CN" 不代表显式设置，只能作参考位），
-  最后兜底 en。
+def recent_sleep_night(profile: UserProfile, now: int) -> int:
+  from insight_rules import is_valid_night
+  return max((row.timestamp for row in profile.sleep_data
+              if now - WEEK_SECONDS < row.timestamp <= now and is_valid_night(row)), default=0)
 
-  两个来源的写法都可能不标准（Profile.language 缺省 "zh-CN"，LLM 层认 "zh-Hans"），
-  统一归一化；归一化不了的值不猜，继续往后兜底（避免 "zh-CN" 静默变英文）。
-  """
-  candidates = [
-    getattr(profile, "last_request_language", None),
-    getattr(profile.profile, "language", None) if profile.profile else None,
-  ]
-  for raw in candidates:
-    if not raw:
-      continue
-    canon = _LANG_CANONICAL.get(raw.strip().lower())
-    if canon:
-      return canon
-    logging.warning("unrecognized profile language %r, trying next source", raw)
-  return "en"
+
+def bedtime_advice_data_stale(profile: UserProfile, now: int) -> bool:
+  advice = profile.bedtime_advice
+  return bool(advice and advice.llm_used is not False and not recent_sleep_night(profile, now))
+
+
+def decide_weekly_sleep_copy(profile: Optional[UserProfile], now: int) -> Optional[WeeklySleepCopy]:
+  """Weekly decision point. Add profile and trend eligibility rules here."""
+  if profile is None or not (latest_night := recent_sleep_night(profile, now)):
+    return None
+  if profile.weekly_sleep_copy:
+    last = max(item.attempted_at for item in profile.weekly_sleep_copy)
+  else:
+    legacy = [profile.sleep_insight, *(r for rows in profile.analysis_reports.values() for r in rows)]
+    last = max((_last_attempt([r], r.language) for r in legacy if r), default=0)
+    if profile.bedtime_advice and profile.bedtime_advice.llm_used is not False:
+      last = max(last, profile.bedtime_advice.generated_at)
+  if now - last < WEEK_SECONDS:
+    return None
+  return WeeklySleepCopy(attempted_at=now, language=_profile_language(profile), latest_night=latest_night)
+
+
+def _llm_copy_current(profile: UserProfile, report) -> bool:
+  if not report.llm_used:
+    return True
+  now = int(time.time())
+  return now - WEEK_SECONDS < (report.generated_at or 0) <= now and bool(recent_sleep_night(profile, now))
+
+
+def _copy_context(uid, profile, conclusions, language, now) -> dict:
+  return {
+    "recent_copy": recent_copy(profile, language, now),
+    "approved_text_variants": {c.key: variants(uid, profile, c.key, language, c.text, now, limit=3)
+                               for c in conclusions if c.visible and c.text},
+  }
 
 
 def _active_plan_digest(profile: UserProfile) -> Optional[dict]:
@@ -117,10 +135,13 @@ class AnalysisContentService:
   def llm(self):
     return self._get_llm()
 
-  def calc_bedtime_advice(self, uid: str, profile: UserProfile, force: bool = False) -> Optional[BedtimeAdvice]:
+  def calc_bedtime_advice(self, uid: str, profile: UserProfile, force: bool = False, *,
+                           allow_online: bool = True, weekly: Optional[WeeklySleepCopy] = None) -> Optional[BedtimeAdvice]:
     """Generate one advice item when absent or at least seven days old."""
     language = _profile_language(profile)
-    if (not force and not bedtime_advice_due(profile, language=language)) or not self.llm or not self.llm.enabled:
+    now = int(time.time())
+    if (weekly is None and not force and not bedtime_advice_due(profile, now=now, language=language)
+        and (allow_online or not bedtime_advice_data_stale(profile, now))):
       return None
 
     class _AdviceData:
@@ -135,16 +156,62 @@ class AnalysisContentService:
       ctx["improvement_goal"] = profile.sleep_health.improvement_goal
     if profile.sleep_mode and profile.sleep_mode.start_time:
       ctx["sleep_mode_start_time"] = profile.sleep_mode.start_time
-    try:
-      result = self.llm.generate_sync("bedtime_advice", ctx, language, [])
-    except Exception as e:
-      logging.error("bedtime advice generation failed for uid=%s: %s", uid, e)
-      return None
+    ctx["recent_copy"] = recent_copy(profile, language, now)
+    previous = profile.bedtime_advice
+    previous_text = (previous.content if previous and previous.language == language
+                     and 0 <= now - previous.generated_at <= 2 * WEEK_SECONDS else None)
+    ctx["previous_bedtime_advice"] = previous_text[:220] if previous_text else None
+    result = None
+    if weekly is not None:
+      import insight_rules as ir
+      base = ir.compute_baselines(profile, _resolve_tz(profile.last_request_timezone))
+      weekly.summary_facts = ir.rule_trend(profile, base, language, 7).text
+      ctx["weekly_summary_choices"] = variants(
+        uid, profile, "trend7", language, weekly.summary_facts, now, limit=3,
+      )
+      if weekly.summary_facts:
+        ctx["weekly_summary_choices"].append(weekly.summary_facts)
+      ctx["weekly_review"] = True
+      prior_weeks = [item for item in profile.weekly_sleep_copy if item.language == language and (item.summary or item.advice)]
+      ctx["previous_weekly_copy"] = [
+        {"summary": item.summary[:300], "advice": item.advice[:220]}
+        for item in prior_weeks[-2:]
+      ]
+      seen = {item.summary for item in prior_weeks}
+      unused = [text for text in ctx["weekly_summary_choices"] if text not in seen]
+      if unused:
+        ctx["weekly_summary_choices"] = unused
+    if allow_online and self.llm and self.llm.enabled:
+      try:
+        result = self.llm.generate_sync("bedtime_advice", ctx, language, [])
+      except Exception as e:
+        logging.warning("bedtime advice generation failed for uid=%s: %s", uid, e)
+    if weekly is not None:
+      choices = ctx["weekly_summary_choices"]
+      summary = result.get("summary") if isinstance(result, dict) else None
+      weekly.summary = summary if summary in choices else next(iter(choices), "")
     content = result.get("content") if isinstance(result, dict) else None
-    if not isinstance(content, str) or not content.strip() or len(content) > 500:
-      logging.warning("bedtime advice rejected for uid=%s: empty or invalid content", uid)
-      return None
-    return BedtimeAdvice(content=content.strip(), language=language, generated_at=int(time.time()))
+    previous_advice = {previous_text}
+    if weekly is not None:
+      previous_advice.update(item.advice for item in prior_weeks[-2:])
+    llm_used = not (
+        not isinstance(content, str) or not content.strip() or len(content) > 500
+        or content.strip() in previous_advice
+        or any(term.casefold() in content.casefold() for term in get_insight_rules()["forbidden_terms"])
+    )
+    if not llm_used:
+      import insight_rules as ir
+      state, base, conclusions = ir.build_night_conclusions(profile, language)
+      facts = (ir.rule_advice(profile, base, state, conclusions, language).text
+               if state not in {"empty", "single_night"} else "")
+      if not facts:
+        facts = ("今晚可以记下上床和起床时间，方便回顾这一周的作息。"
+                 if language == "zh-Hans" else "Try noting your bedtime and wake time to review your routine this week.")
+      choices = variants(uid, profile, "bedtime_advice", language, facts, now, limit=3)
+      content = next((text for text in choices if text not in previous_advice and len(text) <= 500), facts)
+    if weekly is not None:
+      weekly.advice = content.strip()
+    return BedtimeAdvice(content=content.strip(), language=language, generated_at=now, llm_used=llm_used)
 
   _INSIGHT_MODULE_KEYS = [
     ("greeting", 0),
@@ -155,7 +222,8 @@ class AnalysisContentService:
     ("micro_education", 5),
   ]
 
-  def calc_sleep_insight(self, uid: str, profile: UserProfile, force: bool = False) -> Optional[SleepInsightReport]:
+  def calc_sleep_insight(self, uid: str, profile: UserProfile, force: bool = False, *,
+                         allow_online: bool = True) -> Optional[SleepInsightReport]:
     """Generate the 6-module insight report (mindora_advice.md 模块0-5).
 
     生成方式（对照规范 v3 §4）：规则引擎先算结构化结论并填模板（llm_used=False，
@@ -169,16 +237,13 @@ class AnalysisContentService:
 
     existing = profile.sleep_insight
     now = int(time.time())
-    # 文案语言：last_request_language（请求信封）优先，Profile.language 参考，兜底 en
     lang = _profile_language(profile)
+    last_attempt = _last_attempt([existing], lang)
     today_str = ir.anchor_date(profile, _resolve_tz(profile.last_request_timezone)).isoformat()
     if not profile.sleep_data:
       # 零睡眠记录：模板兜底（通用建议 + Mindora 引导，不烧 LLM）。
-      # 已有内容且语言未漂移一律保留——幂等；兜底（llm_used=False）语言漂移则按新语言
-      # 重建（模板零成本，切语言即时生效）；LLM 报告无数据无法重建，保留旧语言内容。
-      if existing is not None and (
-        existing.llm_used or existing.language == _fallback_lang(lang)
-      ):
+      # 没有数据时，用目标语言的模板替换其他语言的旧文案。
+      if existing is not None and existing.language == _fallback_lang(lang):
         return existing
       return build_fallback_insight(
         profile, lang,
@@ -209,6 +274,7 @@ class AnalysisContentService:
     report_data: dict[str, Any] = {
       "input_fingerprint": explore_input_fingerprint(profile, lang),
       "date": today_str, "language": lang, "generated_at": now, "llm_used": False,
+      "llm_attempted_at": last_attempt or None,
     }
     for key, module_id in self._INSIGHT_MODULE_KEYS:
       c = by_key.get(key)
@@ -230,7 +296,7 @@ class AnalysisContentService:
       return existing
 
     # ── LLM 润色（可选）：只重写 title/content，校验失败保留模板 ──
-    if self.llm and self.llm.enabled:
+    if allow_online and self.llm and self.llm.enabled and (force or now - last_attempt >= WEEK_SECONDS):
       class _FakeData:
         date = today_str
         start_date = None
@@ -238,8 +304,14 @@ class AnalysisContentService:
         language = lang
       ctx = extract_sleep_context(profile, _FakeData())
       ctx["conclusions"] = [c.to_llm_dict() for c in night_conclusions]
-      llm_result = self.llm.generate_sync("sleep_insight_polish", ctx, lang, [])
-      if llm_result and _polish_output_ok(llm_result, night_conclusions, lang):
+      ctx.update(_copy_context(uid, profile, night_conclusions, lang, now))
+      report.llm_attempted_at = now
+      try:
+        llm_result = self.llm.generate_sync("sleep_insight_polish", ctx, lang, [])
+      except Exception as e:
+        logging.warning("sleep insight polish failed for uid=%s: %s", uid, e)
+        llm_result = None
+      if llm_result and _polish_output_ok(llm_result, night_conclusions, lang, ctx["approved_text_variants"]):
         for key, _mid in self._INSIGHT_MODULE_KEYS:
           m = llm_result.get(key) or {}
           module = getattr(report, key, None)
@@ -286,7 +358,7 @@ class AnalysisContentService:
     date = base.today.isoformat()
     fingerprint = explore_input_fingerprint(profile, language)
     insight = profile.sleep_insight
-    if insight and insight.date == date and insight.language == language \
+    if insight and _llm_copy_current(profile, insight) and insight.date == date and insight.language == language \
         and insight.input_fingerprint == fingerprint:
       for key, target, title_field, text_field in (
         ("greeting", "header_summary", None, "intro_text"),
@@ -305,7 +377,7 @@ class AnalysisContentService:
           modules[target][title_field] = item.title
     # Newest matching Explore report takes precedence over the legacy insight.
     for report in reversed(profile.analysis_reports.get("analysis_explore", []) or []):
-      if report.date != date or report.start_date is not None or report.language != language \
+      if not _llm_copy_current(profile, report) or report.date != date or report.start_date is not None or report.language != language \
           or report.input_fingerprint != fingerprint:
         continue
       for key, fields in modules.items():
@@ -351,7 +423,7 @@ class AnalysisContentService:
     for report in reversed(profile.analysis_reports.get(request_type, []) or []):
       if report.start_date != start or report.end_date != end or report.language != language:
         continue
-      if report.input_fingerprint != fingerprint:
+      if not _llm_copy_current(profile, report) or report.input_fingerprint != fingerprint:
         continue
       for key, fields in modules.items():
         values = report.modules.get(key)
@@ -362,6 +434,15 @@ class AnalysisContentService:
           if isinstance(value, str) and value.strip():
             fields[field] = value
       break
+    if days == 7:
+      now = int(time.time())
+      for item in reversed(profile.weekly_sleep_copy):
+        if (item.language == language and item.summary and item.summary_facts == trend.text
+            and now - WEEK_SECONDS < item.attempted_at <= now
+            and datetime.datetime.fromtimestamp(item.latest_night, base.tz).date().isoformat() == end
+            and recent_sleep_night(profile, now)):
+          modules["sleep_trends"]["description"] = item.summary
+          break
     return modules
 
   @staticmethod
@@ -402,15 +483,16 @@ class AnalysisContentService:
     kept.sort(key=lambda r: (r.end_date or r.date, r.generated_at))
     return kept[-retention:]
 
-  def calc_analysis_reports(self, uid: str, profile: UserProfile, language: Optional[str] = None, force: bool = False) -> Optional[dict]:
+  def calc_analysis_reports(self, uid: str, profile: UserProfile, language: Optional[str] = None,
+                            force: bool = False, *, allow_online: bool = True) -> Optional[dict]:
     """异步生成 5 个分析能力的当前周期文案报告，返回更新后的 analysis_reports。
 
     在 update_profile 的后台 LLM 更新中调用；/analysis 请求时只读库。
     当前周期已有报告则复用（每周期每能力至多一次 LLM 调用）。
-    语言：last_request_language（请求信封）优先，Profile.language 参考，兜底 en；周期日期按画像最近请求时区（缺省 UTC）。
+    默认使用账号语言；周期日期按画像最近请求时区（缺省 UTC）。
     LLM 不可用或全部失败时返回 None（调用方保留旧数据）。
     """
-    language = language or _profile_language(profile)
+    language = normalize_language(language) if language else _profile_language(profile)
     tz_name = profile.last_request_timezone
     existing = profile.analysis_reports or {}
     reports: dict = {key: list(existing.get(key) or []) for key in ANALYSIS_REPORT_KEYS}
@@ -430,12 +512,10 @@ class AnalysisContentService:
     if not profile.sleep_data:
       # 零睡眠记录：为缺失的当前周期 upsert 模板兜底报告（llm_used=False），不调用 LLM。
       # 幂等只补缺；兜底报告语言漂移则按新语言重建（模板零成本，切语言即时生效）；
-      # 真实 LLM 报告无数据无法重建，保留。数据到达后由下方分支替换为真实报告。
+      # 数据到达后由下方分支替换为真实报告。
       for request_type, start_date, end_date, date, _m in specs:
         current = _current_report(request_type, start_date, end_date, date)
-        if current is not None and (
-          current.llm_used or current.language == _fallback_lang(language)
-        ):
+        if current is not None and current.language == _fallback_lang(language):
           continue
         report = build_fallback_report(
           request_type, profile, language,
@@ -498,20 +578,22 @@ class AnalysisContentService:
         return [*night_conclusions, adv], modules
       return None, None  # 未配置规则模板的类型才允许进入旧 LLM 路径
 
-    llm_on = bool(self.llm and self.llm.enabled)
+    llm_on = bool(allow_online and self.llm and self.llm.enabled)
 
     for request_type, start_date, end_date, date, modules in specs:
-      # 当前周期已有同语言真实报告 → 复用，不重复调 LLM；语言漂移视为过期，重生成。
-      # 规则模板报告（llm_used=False）不算——下次周期自然重算并尝试 LLM 润色
+      # Reuse current facts during the provider cooldown, including rule reports.
       current = _current_report(request_type, start_date, end_date, date)
-      if not force and current is not None and current.llm_used and current.language == language \
-          and current.input_fingerprint == explore_input_fingerprint(profile, language):
+      last_attempt = _last_attempt(reports[request_type], language)
+      allow_polish = llm_on and request_type != "analysis_sleep_day" and (force or now - last_attempt >= WEEK_SECONDS)
+      if not force and current is not None and current.language == language \
+          and current.input_fingerprint == explore_input_fingerprint(profile, language) \
+          and (current.llm_used or not allow_polish):
         continue
 
       rule_conclusions, rule_modules = _rule_group(request_type)
       if rule_modules is None:
         # ── 日视图：沿用 LLM 自由生成（本阶段无对应规则）──
-        if not llm_on:
+        if not allow_polish:
           continue
         class _FakeData:
           pass
@@ -522,6 +604,7 @@ class AnalysisContentService:
         fake.language = language
         fake.modules = modules
         ctx = extract_sleep_context(profile, fake)
+        ctx["recent_copy"] = recent_copy(profile, language, now)
         try:
           llm_result = self.llm.generate_sync(request_type, ctx, language, modules)
         except Exception as e:
@@ -544,10 +627,11 @@ class AnalysisContentService:
         request_type=request_type, date=date, start_date=start_date, end_date=end_date,
         language=language, generated_at=now, llm_used=False, modules=rule_modules,
         input_fingerprint=explore_input_fingerprint(profile, language),
+        llm_attempted_at=last_attempt or None,
       )
 
       # ── LLM 润色（可选）：只重写文本字段，校验失败保留模板 ──
-      if llm_on and rule_conclusions:
+      if allow_polish and rule_conclusions:
         class _FakeData:
           pass
         fake = _FakeData()
@@ -558,12 +642,14 @@ class AnalysisContentService:
         fake.modules = modules
         ctx = extract_sleep_context(profile, fake)
         ctx["conclusions"] = [c.to_llm_dict() for c in rule_conclusions]
+        ctx.update(_copy_context(uid, profile, rule_conclusions, language, now))
+        report.llm_attempted_at = now
         try:
           llm_result = self.llm.generate_sync("insight_polish", ctx, language, modules)
         except Exception as e:
           logging.error(f"insight polish failed for {request_type}: {e}")
           llm_result = None
-        if llm_result and _polish_output_ok(llm_result, rule_conclusions, language):
+        if llm_result and _polish_output_ok(llm_result, rule_conclusions, language, ctx["approved_text_variants"]):
           polish_map = _POLISH_MAP.get(request_type, {})
           for c in rule_conclusions:
             entry = polish_map.get(c.key)
@@ -600,7 +686,7 @@ class AnalysisContentService:
     """读路径（/analysis）零睡眠记录用户：即时补齐缺失的兜底内容（模板，无 LLM 成本），
     让首次请求就能见到建议；有真实数据后由 calc_* 的 LLM 分支自然替换。
 
-    幂等只补缺：已有兜底/真实内容一概不动。返回是否有改动（调用方决定是否落库）。
+    补齐缺失或语言不匹配的内容。返回是否有改动（调用方决定是否落库）。
     """
     if profile.sleep_data:
       return False
@@ -655,7 +741,7 @@ class AnalysisContentService:
     today = ir.anchor_date(profile, tz)
 
     def _fresh(r: AnalysisTextReport) -> bool:
-      if not AnalysisContentService._report_window_fresh(request_type, r, today):
+      if not _llm_copy_current(profile, r) or not AnalysisContentService._report_window_fresh(request_type, r, today):
         return False
       if profile.sleep_data and r.input_fingerprint != explore_input_fingerprint(profile, r.language):
         return False
@@ -720,7 +806,7 @@ class AnalysisContentService:
     tz = _resolve_tz(getattr(profile, "last_request_timezone", None))
     today = ir.anchor_date(profile, tz)
     language = _profile_language(profile)
-    if profile.sleep_data and (report.date != today.isoformat() or
+    if profile.sleep_data and (not _llm_copy_current(profile, report) or report.date != today.isoformat() or
                                report.language != language or
                                report.input_fingerprint != explore_input_fingerprint(profile, language)):
       # 后台报告尚未更新：用当前画像生成同一夜的规则文案，不调用 LLM、不修改库存。

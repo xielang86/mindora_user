@@ -47,8 +47,8 @@ def test_actual_case_v2_hr_only_update_keeps_complete_night():
         (s.start_time, s.duration, s.sleep_type) for s in original.sleep_status]
     assert after.sequence_summaries['core_sleep_duration'] == pytest.approx(324.85)
     assert after.sequence_summaries['total_sleep_duration'] == pytest.approx(517.57)
-    assert (after.onset, after.soe) == (10, 78.1)
-    assert (after.sleep_quality, after.hr_min, after.hr_max) == (95.2, 49, 72)
+    assert (after.onset, after.soe) == (10, 85)
+    assert (after.sleep_quality, after.hr_min, after.hr_max) == (80, 49, 72)
 
 
 def test_actual_case_missing_core_recovers_after_stage_reupload():
@@ -62,10 +62,10 @@ def test_actual_case_missing_core_recovers_after_stage_reupload():
     row = p.sleep_data[-1]
     assert len(p.sleep_data) == 1
     assert row.sequence_summaries['core_sleep_duration'] == pytest.approx(324.85)
-    assert (row.sleep_quality, row.onset, row.soe, row.hr_min, row.hr_max) == (95.2, 10, 78.1, 49, 72)
+    assert (row.sleep_quality, row.onset, row.soe, row.hr_min, row.hr_max) == (80, 10, 85, 49, 72)
 
 
-@pytest.mark.parametrize('name,minutes,score', [('complete',10,78),('missing_core',31,57)])
+@pytest.mark.parametrize('name,minutes,score', [('complete',10,70),('missing_core',31,46)])
 def test_actual_case_all_pages_rules_and_dump_agree(name, minutes, score):
     p = profile_for(name)
     before = p.model_dump()
@@ -90,7 +90,7 @@ def test_shared_legacy_fallback_is_also_used_by_rules_and_scores():
     row = p.sleep_data[-1]
     row.onset = row.soe = None
     assert resolve_sleep_onset(row) == 44
-    assert resolve_sleep_onset_efficiency(row) == 57.5
+    assert resolve_sleep_onset_efficiency(row) == 46.0
     d = AnalysisData(date=DAY, timezone=str(TZ), language='zh-Hans')
     assert build_overview(d,p)['sleep_metrics']['sleep_onset_minutes'] == 31
     card = build_explore(d,p)['onset_efficiency']

@@ -5,7 +5,6 @@
   2. /sleep_plan 端点：sync_plans 落库、query_plans 拉全量、401、quota/tier 下发
 """
 import time
-import types
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -322,50 +321,17 @@ class TestValidation:
 
 # ── /sleep_plan 端点 ─────────────────────────────────────────────────────────
 
-from aiohttp import web
 from aiohttp.test_utils import TestServer, TestClient
-import user_server as us
-from profile_service import UserProfileServ
 
 
-def _build_sleep_plan_app(profile=None, tier="pro"):
-  """最小 aiohttp app：真实 handle_sleep_plan_http + 假存储/假等级。"""
-  saved = {}
+def _build_sleep_plan_app(server, profile=None, tier="pro"):
+  async def get_effective_level(uid, jwt_token):
+    return tier
 
-  class FakeUserServ:
-    def get_profile(self, uid):
-      return profile
-
-    def save_profile(self, uid, p):
-      saved[uid] = p
-
-    _note_request_meta = staticmethod(UserProfileServ._note_request_meta)
-
-  class FakeSrv:
-    def __init__(self):
-      self.user_serv = FakeUserServ()
-      self.debug_uid_set = {"mindora_test_uid1"}
-      self._tier = tier
-      self._tier_cache = {}
-
-    def _parse_for_uid(self, data):
-      if data.jwt_token:
-        return "jwt_uid"
-      if data.uid in self.debug_uid_set:
-        return data.uid
-      return None
-
-    async def _get_effective_level(self, uid, jwt_token):
-      if self._tier is None:
-        return await us.UserServer._get_effective_level(self, uid, jwt_token)
-      return self._tier
-
-  srv = FakeSrv()
-  srv.handle_sleep_plan_http = types.MethodType(us.UserServer.handle_sleep_plan_http, srv)
-  app = web.Application()
-  app.router.add_post("/sleep_plan", srv.handle_sleep_plan_http)
-  app.saved = saved
-  return app
+  server._get_effective_level = get_effective_level
+  if profile is not None:
+    server.user_serv.save_profile("mindora_test_uid1", profile)
+  return server.app
 
 
 def _sync_body(request_type="sync_plans", plans=None, **data_overrides):
@@ -380,8 +346,8 @@ def _sync_body(request_type="sync_plans", plans=None, **data_overrides):
 
 class TestSleepPlanEndpoint:
   @pytest.mark.asyncio
-  async def test_sync_new_plan_persisted(self):
-    app = _build_sleep_plan_app(profile=UserProfile(), tier="pro")
+  async def test_sync_new_plan_persisted(self, profile_http_server):
+    app = _build_sleep_plan_app(profile_http_server, profile=UserProfile(), tier="pro")
     plan = make_plan(updated_at=NOW).model_dump(mode="json")
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/sleep_plan", json=_sync_body(plans=[plan]))
@@ -394,14 +360,14 @@ class TestSleepPlanEndpoint:
       assert data["rejected"] == []
       assert data["server_time"] > 0
     # 已落库 + 环境信息已记录
-    saved = app.saved["mindora_test_uid1"]
+    saved = profile_http_server.user_serv.get_profile("mindora_test_uid1")
     assert saved.sleep_plans[0].plan_id == "PLAN-0001"
     assert saved.last_request_timezone == "Asia/Shanghai"
     assert saved.last_request_language == "zh-Hans"
 
   @pytest.mark.asyncio
-  async def test_free_tier_rejected(self):
-    app = _build_sleep_plan_app(profile=UserProfile(), tier="free")
+  async def test_free_tier_rejected(self, profile_http_server):
+    app = _build_sleep_plan_app(profile_http_server, profile=UserProfile(), tier="free")
     plan = make_plan(updated_at=NOW).model_dump(mode="json")
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/sleep_plan", json=_sync_body(plans=[plan]))
@@ -411,9 +377,9 @@ class TestSleepPlanEndpoint:
       assert data["plans"] == []
 
   @pytest.mark.asyncio
-  async def test_query_plans_returns_stored(self):
+  async def test_query_plans_returns_stored(self, profile_http_server):
     profile = UserProfile(sleep_plans=[make_plan(updated_at=NOW - 10)])
-    app = _build_sleep_plan_app(profile=profile, tier="premium")
+    app = _build_sleep_plan_app(profile_http_server, profile=profile, tier="premium")
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/sleep_plan", json=_sync_body(request_type="query_plans"))
       data = (await resp.json())["data"]
@@ -423,8 +389,8 @@ class TestSleepPlanEndpoint:
       assert data["rejected"] == []
 
   @pytest.mark.asyncio
-  async def test_query_plans_empty_for_new_user(self):
-    app = _build_sleep_plan_app(profile=None, tier="free")
+  async def test_query_plans_empty_for_new_user(self, profile_http_server):
+    app = _build_sleep_plan_app(profile_http_server, profile=None, tier="free")
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/sleep_plan", json=_sync_body(request_type="query_plans"))
       data = (await resp.json())["data"]
@@ -432,8 +398,8 @@ class TestSleepPlanEndpoint:
       assert data["quota"]["used"] == 0
 
   @pytest.mark.asyncio
-  async def test_unauthorized(self):
-    app = _build_sleep_plan_app(profile=UserProfile())
+  async def test_unauthorized(self, profile_http_server):
+    app = _build_sleep_plan_app(profile_http_server, profile=UserProfile())
     body = _sync_body(request_type="query_plans")
     body["data"] = {"uid": "someone_else"}
     async with TestClient(TestServer(app)) as client:
@@ -441,9 +407,9 @@ class TestSleepPlanEndpoint:
       assert resp.status == 401
 
   @pytest.mark.asyncio
-  async def test_tombstone_sync_removes_plan(self):
+  async def test_tombstone_sync_removes_plan(self, profile_http_server):
     profile = UserProfile(sleep_plans=[make_plan(updated_at=NOW - 100)])
-    app = _build_sleep_plan_app(profile=profile, tier="pro")
+    app = _build_sleep_plan_app(profile_http_server, profile=profile, tier="pro")
     ts = tombstone(ts=NOW).model_dump(mode="json")
     async with TestClient(TestServer(app)) as client:
       resp = await client.post("/sleep_plan", json=_sync_body(plans=[ts]))
@@ -451,4 +417,4 @@ class TestSleepPlanEndpoint:
       assert data["plans"] == []
       assert data["quota"]["used"] == 0
     # 墓碑保留在存储里（多端同步需要）
-    assert app.saved["mindora_test_uid1"].sleep_plans[0].deleted is True
+    assert profile_http_server.user_serv.get_profile("mindora_test_uid1").sleep_plans[0].deleted is True

@@ -345,10 +345,10 @@ def test_explore_all_real_fields():
 
   ss = out["score_summary"]
   assert ss["score"] == 46
-  assert (ss["efficiency_score"], ss["structure_score"], ss["fluctuation_score"]) == (92, 42, 74)
+  assert (ss["efficiency_score"], ss["structure_score"], ss["fluctuation_score"]) == (81, 42, 74)
   assert ss["dimension_scores"]["schedule"] == ss["structure_score"]
   assert ss["dimension_scores"]["continuity"] == ss["fluctuation_score"]
-  assert ss["index_version"] == "mindora-insight-v3-draft-5"
+  assert ss["index_version"] == "mindora-insight-v3-draft-6"
 
   oe = out["onset_efficiency"]
   assert oe["onset_minutes"] == 14
@@ -481,7 +481,8 @@ def test_explore_omits_stage_percentages_when_night_has_unspecified_stage():
   assert all(key not in structure for key in ("rem_percent", "deep_percent", "core_percent"))
 
 
-def test_explore_same_day_stale_report_and_language_are_rejected():
+def test_explore_same_day_stale_report_and_language_are_rejected(monkeypatch):
+  monkeypatch.setattr("analysis_builders.time.time", lambda: _ts(0) + 3600)
   from analysis_content import explore_input_fingerprint
   from user_profile import AnalysisTextReport
   profile = _explore_profile()
@@ -493,7 +494,7 @@ def test_explore_same_day_stale_report_and_language_are_rejected():
   profile.analysis_reports["analysis_explore"] = [report]
   d = _d(date=TODAY.isoformat())
   assert build_explore(d, profile)["onset_efficiency"]["description"] == "polished"
-  assert build_explore(d, profile)["onset_efficiency"]["score"] == 92
+  assert build_explore(d, profile)["onset_efficiency"]["score"] == 81
   assert build_explore(d, profile)["sleep_structure"]["description"]
   profile.sleep_data[0].onset = 10
   out = build_explore(d, profile)

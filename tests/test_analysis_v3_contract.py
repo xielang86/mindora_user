@@ -125,8 +125,9 @@ def test_polish_rejects_new_claims_missing_numbers_and_moved_numbers():
   assert not polish_output_ok({"onset": {"title": "变化", "text": "变化 3 分钟。"}}, negative, "zh-Hans")
 
 
-def test_same_day_report_is_invalidated_after_record_correction():
+def test_same_day_report_is_invalidated_after_record_correction(monkeypatch):
   ts = int(datetime.datetime(2026, 10, 12, 7, tzinfo=datetime.timezone.utc).timestamp())
+  monkeypatch.setattr("analysis_content.time.time", lambda: ts + 60)
   profile = UserProfile(sleep_data=[_night(ts)], last_request_timezone="UTC")
   date = "2026-10-12"
   report = AnalysisTextReport(request_type="analysis_sleep_day", date=date, language="en",

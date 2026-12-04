@@ -19,7 +19,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from analysis_fallback import _canonical_lang, _nickname
-from sleep_session_builder import resolve_sleep_onset
+from sleep_session_builder import resolve_sleep_onset, _score_sleep_onset_efficiency
 from sleep_metrics import build_sleep_metrics, has_unspecified_stage, score_stage_summary
 from analysis_score import daily_score, effective_sleep_plan
 from insight_rules_config import get_insight_rules
@@ -1429,7 +1429,7 @@ def compute_insight_indices(profile: UserProfile, base: Baseline) -> dict:
     onset_source = (onset_metrics or {}).get("sleep_onset_source")
     onset = (onset_metrics or {}).get("sleep_onset_minutes")
     if onset is not None:
-        sol_s = _clamp(100 - max(0.0, onset - p["sol_full_min"]) * p["sol_penalty_per_min"])
+        sol_s = _score_sleep_onset_efficiency(onset)
         if onset_source == "estimated":
             sol_s = min(sol_s, 85)
         elif onset_source in {"mindora_play", "reported"}:

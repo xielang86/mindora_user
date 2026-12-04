@@ -895,9 +895,9 @@ def test_update_profile_basic_does_not_call_llm(monkeypatch):
     mindora_record={"sleep.scene.cocos_island_moonlight": []},
   )
 
-  succ = serv.update_profile_basic("user-1", new_profile)
+  merged = serv.update_profile_basic("user-1", new_profile)
 
-  assert succ is True
+  assert merged is saved["profile"]
   assert saved["uid"] == "user-1"
   assert saved["profile"].behaviors["heart_rate"] == [(1, 70)]
 
@@ -912,8 +912,8 @@ def test_update_profile_llm_applies_results(monkeypatch):
   monkeypatch.setattr(serv, "calc_sleep_reco", lambda uid, new, old: [_scenario("fresh_sleep")])
   monkeypatch.setattr(serv, "calc_standard_sop_reco", lambda uid, new, old: [_scenario("fresh_sop")])
 
-  monkeypatch.setattr(serv, "calc_sleep_insight", lambda uid, profile: _insight_report("LLM greeting"))
-  monkeypatch.setattr(serv, "calc_analysis_reports", lambda uid, profile: {"analysis_sleep_day": []})
+  monkeypatch.setattr(serv.content, "calc_sleep_insight", lambda uid, profile, **kwargs: _insight_report("LLM greeting"))
+  monkeypatch.setattr(serv.content, "calc_analysis_reports", lambda uid, profile, **kwargs: {"analysis_sleep_day": []})
 
   succ = serv.update_profile_llm("user-1")
 
@@ -966,6 +966,7 @@ async def test_schedule_llm_update_if_needed_respects_cooldown(monkeypatch):
 
 async def test_handle_update_profile_returns_quickly(monkeypatch):
   server = UserServer.__new__(UserServer)
+  server._update_executor = server._llm_executor = server._query_executor = None
   server.server_semaphore = asyncio.Semaphore(Config.MaxServerConcurrent)
   server._llm_tracker_lock = asyncio.Lock()
   server._llm_update_tracker = {}
@@ -974,18 +975,25 @@ async def test_handle_update_profile_returns_quickly(monkeypatch):
   server._llm_last_attempt = {}
   server._llm_semaphore = asyncio.Semaphore(Config.MAX_LLM_BACKGROUND_TASKS)
   server.debug_uid_set = {"test_debug_user_001"}
+  llm_started = threading.Event()
+  allow_llm_finish = threading.Event()
+  monkeypatch.setattr(Config, "ENABLE_SLEEP_RECO", True)
 
   class FakeUserServ:
     def update_profile_basic(self, uid, new_profile, health_schema_version=None, timezone=None, language=None):
-      return True
+      return UserProfile(revision=4)
 
     def update_profile_llm(self, uid, skip_reco=False, skip_analysis=False):
-      # This should run in background, not block the response.
-      time.sleep(5)
+      llm_started.set()
+      if not allow_llm_finish.wait(timeout=3):
+        raise AssertionError("test did not release the background LLM")
       return True
 
     def get_profile(self, uid):
-      return None  # 响应里 data 允许为 None（见同步约定 §3 的兜底）
+      return UserProfile(revision=5)
+
+    def clear_analysis_pending(self, uid, sleep_timestamp=None):
+      pass
 
   server.user_serv = FakeUserServ()
 
@@ -995,24 +1003,20 @@ async def test_handle_update_profile_returns_quickly(monkeypatch):
     version="1.0",
     data=ProfileData(
       uid="test_debug_user_001",
+      user_profile=UserProfile(),
       skip_sleep_scenarios_reco_update=False,
     ),
   )
 
-  start = time.monotonic()
-  response = await server.handle_update_profile(request)
-  elapsed = time.monotonic() - start
-
-  assert response.code == 0
-  assert elapsed < 1.0
-
-  # Clean up any background task that was scheduled.
-  for task in list(server._llm_tasks):
-    task.cancel()
-    try:
-      await task
-    except asyncio.CancelledError:
-      pass
+  try:
+    response = await asyncio.wait_for(server.handle_update_profile(request), timeout=1)
+    assert response.code == 0
+    assert response.data == {"accepted": True, "revision": 4}
+    assert await asyncio.to_thread(llm_started.wait, 1)
+    assert not server._llm_pending["test_debug_user_001"].done()
+  finally:
+    allow_llm_finish.set()
+    await asyncio.gather(*server._llm_tasks)
 
 
 # ── 个人资料同步约定（个人资料同步约定.md）────────────────────────
@@ -1081,9 +1085,10 @@ def test_apply_basic_update_merges_personal_profile_for_existing():
   assert merged.profile.phone == "13866997600"  # 未提交字段不被抹掉
 
 
-async def test_handle_update_profile_returns_uid_msg_and_merged_profile():
-  """同步约定 §2/§3：msg 回显 uid 而非 timestamp；data 返回合并后的完整 profile。"""
+async def test_handle_update_profile_returns_uid_msg_and_revision():
+  """msg 回显 UID；data 确认写入并返回画像版本。"""
   server = UserServer.__new__(UserServer)
+  server._update_executor = None
   server.server_semaphore = asyncio.Semaphore(Config.MaxServerConcurrent)
   server._llm_tracker_lock = asyncio.Lock()
   server._llm_update_tracker = {}
@@ -1093,14 +1098,11 @@ async def test_handle_update_profile_returns_uid_msg_and_merged_profile():
   server._llm_semaphore = asyncio.Semaphore(Config.MAX_LLM_BACKGROUND_TASKS)
   server.debug_uid_set = {"test_debug_user_001"}
 
-  merged_profile = UserProfile(uid_emb=[], long_term_profile=[],
+  merged_profile = UserProfile(uid_emb=[], long_term_profile=[], revision=7,
                                profile=Profile(nickname="www"))
 
   class FakeUserServ:
     def update_profile_basic(self, uid, new_profile, health_schema_version=None, timezone=None, language=None):
-      return True
-
-    def get_profile(self, uid):
       return merged_profile
 
   server.user_serv = FakeUserServ()
@@ -1110,10 +1112,10 @@ async def test_handle_update_profile_returns_uid_msg_and_merged_profile():
     request_type="update_profile",
     timestamp=ts,
     version="1.0",
-    data=ProfileData(uid="test_debug_user_001"),
+    data=ProfileData(uid="test_debug_user_001", user_profile=UserProfile(profile=Profile(nickname="www"))),
   )
   response = await server.handle_update_profile(request)
   assert response.code == 0
   assert "test_debug_user_001" in response.msg
   assert str(ts) not in response.msg
-  assert response.data["user_profile"]["profile"]["nickname"] == "www"
+  assert response.data == {"accepted": True, "revision": merged_profile.revision}
