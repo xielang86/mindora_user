@@ -1,0 +1,13 @@
+{
+  "default": "en",
+  "supported": ["en", "zh-Hans"],
+  "aliases": {
+    "zh": "zh-Hans",
+    "zh-CN": "zh-Hans",
+    "zh-SG": "zh-Hans",
+    "zh-Hant": "zh-Hans",
+    "zh-TW": "zh-Hans",
+    "zh-HK": "zh-Hans",
+    "zh-MO": "zh-Hans"
+  }
+}

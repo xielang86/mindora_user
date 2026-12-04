@@ -103,6 +103,7 @@ from pathlib import Path
 
 sys.path.insert(0, ".")
 import user_server
+from common.sleep_copy import ANALYSIS_TEXT_SLOTS, variants
 from content_tags import catalog_by_command
 from llm.reco import _load_sop_candidate_scenarios
 from sop_ranking import rank_sops, rules
@@ -115,6 +116,17 @@ if not isinstance(candidate_data, list) or not candidate_data:
 if not rules()["version"] or not catalog_by_command() or not candidates:
     raise SystemExit("Recommendation rules, catalog or candidates are empty.")
 rank_sops(UserProfile(), [item.stages[0].cmd_name for item in candidates])
+
+languages = json.loads(Path("data/languages.json").read_text(encoding="utf-8"))["supported"]
+slots = {slot for fields in ANALYSIS_TEXT_SLOTS.values() for slot, _ in fields.values()}
+slots.update(("bedtime_advice", "micro_education", "stage_insights"))
+facts = "Deployment check"
+profile = UserProfile()
+for slot in sorted(slots):
+    for language in languages:
+        choices = variants("release-check", profile, slot, language, facts, now=0)
+        if not choices or facts not in choices[0]:
+            raise SystemExit(f"Cannot render data/sleep_copy.json slot {slot} for {language}.")
 PY
   )
 }

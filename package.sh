@@ -65,6 +65,9 @@ PACKAGES=(
   llm             # ark_chat / analysis / reco
   uid             # uuid
 )
+# These modules are copied with common/. Check them explicitly so a checkout
+# missing the companion code cannot produce an incomplete sleep-copy release.
+REQUIRED_PACKAGE_FILES=(common/languages.py common/sleep_copy.py)
 READ_ONLY_DATA=(
   data/languages.json             # 睡眠文案语言配置
   data/sleep_copy.json            # 按规范离线编译的睡眠文案库
@@ -107,7 +110,7 @@ if ((!UPDATE)) && [[ ! -s "$PUBLIC_KEY_SOURCE" ]]; then
   echo "MISSING or empty JWT public key: $PUBLIC_KEY_SOURCE" >&2
   missing=1
 fi
-for f in "${REQUIRED[@]}"; do
+for f in "${REQUIRED[@]}" "${REQUIRED_PACKAGE_FILES[@]}"; do
   if [[ ! -f "$f" ]]; then
     echo "MISSING(required): $f" >&2
     missing=1
@@ -125,7 +128,7 @@ if [[ $missing -ne 0 ]]; then
 fi
 
 if ((CHECK)); then
-  echo "清单校验通过：${#REQUIRED[@]} 个文件 + ${#PACKAGES[@]} 个包目录齐全。"
+  echo "清单校验通过：$(( ${#REQUIRED[@]} + ${#REQUIRED_PACKAGE_FILES[@]} )) 个文件 + ${#PACKAGES[@]} 个包目录齐全。"
   exit 0
 fi
 
