@@ -12,9 +12,12 @@
 存储：UserProfile.sleep_plans 全量（含墓碑）。墓碑暂不物理清理——清理后老设备重传同 plan_id
 会复活计划，且每用户最多 5 条量级，膨胀可忽略。
 """
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -24,6 +27,7 @@ from user_profile import SyncedSleepPlan
 PLAN_KINDS = ("custom", "habit_formation", "jet_lag", "anxiety_relief")
 OFFICIAL_KINDS = ("habit_formation", "jet_lag", "anxiety_relief")
 OFFICIAL_DAYS_COUNT = {"habit_formation": 21, "jet_lag": 7, "anxiety_relief": 14}
+PRESETS_PATH = Path(__file__).resolve().parent / "data" / "sleep_plan_presets.json"
 PLAN_STATUSES = ("not_enabled", "active", "completed", "stopped")
 REMINDER_MINUTES_CHOICES = (15, 30, 60, 90)
 ALARM_SOUND_IDS = ("temple_bell", "sunlit_coast", "rainforest_mist")
@@ -31,6 +35,39 @@ SLEEP_AID_CATEGORIES = ("smart", "preference", "trending")
 MIN_TARGET_MINUTES = 60
 # 名称预算：中文/全角 12 字，英文/半角 28 字；用 84 个单位保证混排两端一致。
 MAX_CUSTOM_NAME_UNITS = 84
+
+
+@lru_cache(maxsize=1)
+def _preset_catalog():
+  catalog = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
+  kinds = [preset["kind"] for preset in catalog["presets"]]
+  if len(kinds) != len(OFFICIAL_KINDS) or set(kinds) != set(OFFICIAL_KINDS):
+    raise ValueError("Sleep plan preset catalog must define each official kind once")
+  for preset in catalog["presets"]:
+    cycle = preset["cycle"]
+    if cycle["type"] != "fixed_daily" or type(cycle["days_count"]) is not int or cycle["days_count"] <= 0:
+      raise ValueError("Official presets require a positive fixed_daily cycle")
+    if any(not isinstance(preset["i18n"]["en"].get(field), str)
+           for field in ("title", "summary", "description")):
+      raise ValueError("Official presets require complete English copy")
+  return catalog
+
+
+def query_presets(language: Optional[str]) -> dict:
+  catalog = _preset_catalog()
+  # The public catalog has its own translations, independent of LLM languages.
+  locale = (language or "en").strip().lower().replace("_", "-")
+  if locale in {"zh", "zh-cn", "zh-sg"}:
+    locale = "zh-hans"
+  elif locale in {"zh-tw", "zh-hk", "zh-mo"}:
+    locale = "zh-hant"
+  presets = []
+  for preset in catalog["presets"]:
+    translations = preset["i18n"]
+    copy = translations.get(locale) or translations.get(locale.split("-")[0]) or translations["en"]
+    presets.append({"kind": preset["kind"], "cycle": dict(preset["cycle"]),
+                    **{field: copy[field] for field in ("title", "summary", "description")}})
+  return {"catalog_version": catalog["catalog_version"], "presets": presets}
 
 
 def custom_name_units(name: str) -> int:
@@ -129,7 +166,7 @@ def has_3_consecutive_weekdays(weekdays) -> bool:
 def name_width(name: str) -> int:
   return sum(2 if ord(c) >= 0x2E80 else 1 for c in name)
 
-def validate_full_plan(plan: SyncedSleepPlan) -> Optional[str]:
+def validate_full_plan(plan: SyncedSleepPlan, existing: Optional[SyncedSleepPlan] = None) -> Optional[str]:
   """校验一条完整上报（非墓碑），返回 rejected reason 或 None。"""
   if plan.kind not in PLAN_KINDS:
     return "invalid_plan"
@@ -166,8 +203,13 @@ def validate_full_plan(plan: SyncedSleepPlan) -> Optional[str]:
     if not has_3_consecutive_weekdays(plan.cycle.weekdays):
       return "invalid_cycle"
   else:
-    # 官方预设：fixed_daily + 固定总天数
-    if plan.cycle.type != "fixed_daily" or plan.cycle.days_count != OFFICIAL_DAYS_COUNT[plan.kind]:
+    # 兼容旧 App 的内置周期及已保存实例的原周期。
+    allowed_days = {OFFICIAL_DAYS_COUNT[plan.kind]}
+    allowed_days.update(preset["cycle"]["days_count"] for preset in _preset_catalog()["presets"]
+                        if preset["kind"] == plan.kind)
+    if existing and not existing.deleted and existing.kind == plan.kind and existing.cycle:
+      allowed_days.add(existing.cycle.days_count)
+    if plan.cycle.type != "fixed_daily" or plan.cycle.days_count is None or plan.cycle.days_count not in allowed_days:
       return "invalid_cycle"
   return None
 
@@ -253,7 +295,7 @@ def sync_plans(
       continue
 
     # 完整计划：先校验字段
-    reason = validate_full_plan(plan)
+    reason = validate_full_plan(plan, existing)
     if reason:
       result.rejected.append({"plan_id": plan.plan_id, "reason": reason})
       continue

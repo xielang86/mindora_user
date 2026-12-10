@@ -21,9 +21,9 @@ from zoneinfo import ZoneInfo
 from analysis_fallback import _canonical_lang, _nickname
 from sleep_session_builder import resolve_sleep_onset, _score_sleep_onset_efficiency
 from sleep_metrics import build_sleep_metrics, has_unspecified_stage, score_stage_summary
-from analysis_score import daily_score, effective_sleep_plan
+from analysis_score import daily_score, sleep_duration_score
 from insight_rules_config import get_insight_rules
-from user_profile import UserProfile, SleepResult, short_scene_id, active_sleep_plan
+from user_profile import UserProfile, SleepResult, short_scene_id
 
 
 class _RulesProxy:
@@ -1445,12 +1445,9 @@ def compute_insight_indices(profile: UserProfile, base: Baseline) -> dict:
     # 睡眠结构：时长分 + 连续性分 + 阶段稳定分。
     dur_s = cont_s = stage_s = None
     summ = score_stage_summary(latest) if (latest and latest.sleep_status) else {}
-    if summ:
-        plan = effective_sleep_plan(profile, min(s.start_time for s in latest.sleep_status))
-        target = getattr(plan, "target_minutes", None) or getattr(plan, "target_duration_min", None) or 480
-        tst = summ.get("total_sleep_duration")
-        if tst is not None:
-            dur_s = _clamp(100 - abs(tst - target) / 1.5)
+    tst = summ.get("total_sleep_duration")
+    if tst is not None:
+        dur_s = sleep_duration_score(tst)
     # Use the full stage span (sleep + awake), so awake share remains in [0, 1].
     # 0–3% awake gets 100; 97–100% gets 0; interpolate linearly between.
     span = summ.get("sleep_span") if summ else None

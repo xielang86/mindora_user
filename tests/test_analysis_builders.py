@@ -344,11 +344,11 @@ def test_explore_all_real_fields():
   assert out["data_ready"] is True
 
   ss = out["score_summary"]
-  assert ss["score"] == 46
-  assert (ss["efficiency_score"], ss["structure_score"], ss["fluctuation_score"]) == (81, 42, 74)
+  assert ss["score"] == 55
+  assert (ss["efficiency_score"], ss["structure_score"], ss["fluctuation_score"]) == (81, 54, 74)
   assert ss["dimension_scores"]["schedule"] == ss["structure_score"]
   assert ss["dimension_scores"]["continuity"] == ss["fluctuation_score"]
-  assert ss["index_version"] == "mindora-insight-v3-draft-6"
+  assert ss["index_version"] == "mindora-insight-v3-draft-7"
 
   oe = out["onset_efficiency"]
   assert oe["onset_minutes"] == 14
@@ -358,7 +358,7 @@ def test_explore_all_real_fields():
   st = out["sleep_structure"]
   # 最长连续非 awake 段 = 180+90 = 270 分钟（不是 time_in_bed）
   assert st["continuous_sleep_minutes"] == 270
-  assert st["score"] == 42
+  assert st["score"] == 54
 
   nf = out["night_fluctuation"]
   assert nf["heart_rate_range"] == "54-86bpm"  # 不再是 hr_mid±15 的编造

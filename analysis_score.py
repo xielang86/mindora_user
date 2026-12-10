@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from typing import Optional
 
-from user_profile import SleepResult, UserProfile, active_sleep_plan
+from user_profile import SleepResult, UserProfile
 from sleep_session_builder import cap_sleep_quality, resolve_sleep_quality
 from sleep_metrics import estimate_sleep_window, _timeline
 
-SCORE_VERSION = "mindora-score-v3-draft-5"
-INDEX_VERSION = "mindora-insight-v3-draft-6"
+SCORE_VERSION = "mindora-score-v3-draft-6"
+INDEX_VERSION = "mindora-insight-v3-draft-7"
 LEGACY_SCORE_VERSION = "mindora-score-legacy-v1"
+FULL_DURATION_SCORE_MINUTES = 450
 WEIGHTS = {"duration": .35, "efficiency": .25, "continuity": .20, "schedule": .20}
 
 
@@ -29,15 +30,9 @@ def _bed_minutes(intervals: list[tuple[int, int]]) -> Optional[float]:
   return sum(end - start for start, end in merged) / 60 if merged else None
 
 
-def effective_sleep_plan(profile: UserProfile, night_start_ts: int):
-  """Use only goals known to be active when the night began."""
-  plan = active_sleep_plan(profile)
-  if plan is not None and plan.activated_at is not None and plan.activated_at <= night_start_ts:
-    return plan
-  legacy = profile.sleep_plan
-  if legacy is not None and legacy.updated_at and legacy.updated_at > night_start_ts:
-    return None
-  return legacy
+def sleep_duration_score(minutes: float) -> float:
+  """Score observed sleep duration against the common 7.5-hour threshold."""
+  return _clamp(100 - max(0.0, FULL_DURATION_SCORE_MINUTES - minutes) / 1.5)
 
 
 def _insight_indices_for_night(record: SleepResult, profile: UserProfile, tz=None) -> dict:
@@ -62,13 +57,7 @@ def daily_score(record: SleepResult, profile: UserProfile, *, tz=None, insight_i
   scores: dict[str, float] = {}
   estimated_dimensions = []
 
-  plan = effective_sleep_plan(profile, min(s.start_time for s in record.sleep_status))
-  target = getattr(plan, "target_minutes", None) or getattr(plan, "target_duration_min", None)
-  target_source = "personal" if target and target > 0 else "default_8h"
-  if target_source != "personal":
-    target = 480
-    estimated_dimensions.append("duration")
-  scores["duration"] = _clamp(100 - abs(tst - target) / 1.5)
+  scores["duration"] = sleep_duration_score(tst)
 
   window = estimate_sleep_window(record, profile)
   tib = window["time_in_bed_minutes"] if window else _bed_minutes(record.in_bed_intervals)
@@ -99,7 +88,7 @@ def daily_score(record: SleepResult, profile: UserProfile, *, tz=None, insight_i
           "dimension_scores": {k: round(v) for k, v in sorted(scores.items())},
           "available_dimensions": sorted(scores), "dimension_count": len(scores),
           "estimated_dimensions": sorted(estimated_dimensions),
-          "duration_target_source": target_source,
+          "duration_target_source": "fixed_7_5h",
           "in_bed_source": window["source"] if window else "unavailable"}
 
 

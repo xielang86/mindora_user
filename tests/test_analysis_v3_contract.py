@@ -45,11 +45,11 @@ def test_future_plan_does_not_change_old_healthkit_night_target():
                          activated_at=ts + 86400, target_minutes=660,
                          sleep_time=1230, wake_time=450)
   profile = UserProfile(sleep_data=[night], sleep_plans=[plan])
-  assert daily_score(night, profile)["duration_target_source"] == "default_8h"
+  assert daily_score(night, profile)["duration_target_source"] == "fixed_7_5h"
   assert period_score([night], profile)["score_version"] == SCORE_VERSION
   indices = compute_insight_indices(profile, compute_baselines(profile, datetime.timezone.utc))
   assert indices["onset_index"] == 85  # estimated 10 min is capped, not perfect
-  assert indices["structure_index"] == 78  # duration uses the existing default 8h target
+  assert indices["structure_index"] == 89
   assert indices["stability_index"] == 100
 
 
@@ -75,7 +75,7 @@ def test_overall_uses_each_nights_own_structure_and_stability_indices():
 
 
 @pytest.mark.parametrize("awake_minutes,continuity,structure", [
-  (0, 100, 70), (3, 100, 71), (50, 50, 67), (97, 0, 50),
+  (0, 100, 44), (3, 100, 44), (50, 50, 22), (97, 0, 0),
 ])
 def test_structure_keeps_documented_weights_with_awake_share_continuity(awake_minutes, continuity, structure):
   ts = int(datetime.datetime(2026, 10, 12, 7, tzinfo=datetime.timezone.utc).timestamp())
@@ -85,13 +85,37 @@ def test_structure_keeps_documented_weights_with_awake_share_continuity(awake_mi
     SleepElement(start_time=ts - int((100 - first_sleep) * 60), duration=awake_minutes, sleep_type="awake"),
     SleepElement(start_time=ts - int(first_sleep * 60), duration=first_sleep, sleep_type="core"),
   ])
-  # The goal changes the duration subscore; the stability index exposes the
-  # continuity subscore when no heart/respiratory subscores are available.
-  profile = UserProfile(sleep_data=[night], sleep_plan=SleepPlan(
-    target_duration_min=20, target_bed_time="23:30", target_wake_time="07:00"))
+  # The absolute duration is too short to contribute to the structure index.
+  # With no heart/respiratory subscores, stability exposes continuity directly.
+  profile = UserProfile(sleep_data=[night])
   indices = compute_insight_indices(profile, compute_baselines(profile, datetime.timezone.utc))
   assert indices["structure_index"] == structure
   assert indices["stability_index"] == continuity
+
+
+@pytest.mark.parametrize("minutes,duration,structure", [
+  (360, 40, 66), (390, 60, 78), (420, 80, 89),
+  (450, 100, 100), (480, 100, 100), (510, 100, 100),
+])
+def test_duration_scoring_is_independent_of_account_and_legacy_plans(minutes, duration, structure):
+  ts = int(datetime.datetime(2026, 10, 12, 7, tzinfo=datetime.timezone.utc).timestamp())
+  night = _night(ts, minutes)
+  night.in_bed_intervals = [(ts - (minutes + 15) * 60, ts)]
+  profile = UserProfile(sleep_data=[night])
+  expected = daily_score(night, profile)
+  expected_period = period_score([night], profile)
+  assert expected["dimension_scores"]["duration"] == duration
+  assert expected["dimension_scores"]["schedule"] == structure
+  assert "duration" not in expected["estimated_dimensions"]
+
+  profile.sleep_plan = SleepPlan(target_duration_min=360)
+  assert daily_score(night, profile) == expected
+  profile.sleep_plans = [SyncedSleepPlan(plan_id="active", updated_at=ts - 86400,
+                                       status="active", activated_at=ts - 86400,
+                                       target_minutes=540)]
+  night.goal_achieved = 50
+  assert daily_score(night, profile) == expected
+  assert period_score([night], profile) == expected_period
 
 
 def test_short_night_with_four_dimensions_stays_below_sixty():

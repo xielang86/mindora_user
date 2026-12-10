@@ -346,6 +346,62 @@ def _sync_body(request_type="sync_plans", plans=None, **data_overrides):
 
 class TestSleepPlanEndpoint:
   @pytest.mark.asyncio
+  async def test_authenticated_presets_then_account_plans(self, profile_http_server, monkeypatch):
+    import user_server as us
+
+    server = profile_http_server
+    app = _build_sleep_plan_app(server, tier="premium")
+    async with TestClient(TestServer(app)) as client:
+      with monkeypatch.context() as m:
+        def forbidden(*args, **kwargs):
+          pytest.fail("preset lookup must not access membership or profile storage")
+
+        m.setattr(server, "_get_effective_level", forbidden)
+        m.setattr(server.user_serv, "get_profile", forbidden)
+        m.setattr(server.user_serv, "save_profile", forbidden)
+
+        def verify(token):
+          if token == "expired":
+            raise us.jwt.ExpiredSignatureError()
+          if token == "invalid":
+            raise us.jwt.InvalidTokenError()
+          if token == "no-subject":
+            return {}
+          assert token == "valid"
+          return {"uid": "logged-in-user"}
+
+        m.setattr(us, "verify_token", verify)
+        for token in (None, "", "invalid", "expired", "no-subject"):
+          response = await client.post("/sleep_plan", json=_sync_body(
+            request_type="query_presets", jwt_token=token,
+          ))
+          assert response.status == 401
+        response = await client.post("/sleep_plan", json=_sync_body(
+          request_type="query_presets", uid=None, jwt_token="valid", language="zh-CN",
+        ))
+        assert response.status == 200
+        catalog = (await response.json())["data"]
+        assert [p["kind"] for p in catalog["presets"]] == list(sps.OFFICIAL_KINDS)
+        assert catalog["presets"][0]["title"] == "睡眠习惯养成"
+        assert all("plan_id" not in p and "status" not in p for p in catalog["presets"])
+
+      response = await client.post("/sleep_plan", json=_sync_body(request_type="query_plans"))
+      assert (await response.json())["data"]["plans"] == []
+
+      plan = make_official(updated_at=NOW).model_dump(mode="json")
+      readonly = await client.post("/sleep_plan", json=_sync_body(
+        request_type="query_presets", plans=[plan], uid=None,
+      ))
+      assert readonly.status == 400
+      response = await client.post("/sleep_plan", json=_sync_body(plans=[plan]))
+      assert response.status == 200
+      response = await client.post("/sleep_plan", json=_sync_body(request_type="query_plans"))
+      data = (await response.json())["data"]
+      assert [p["plan_id"] for p in data["plans"]] == [plan["plan_id"]]
+      assert data["quota"]["used"] == 1
+      assert "presets" not in data
+
+  @pytest.mark.asyncio
   async def test_sync_new_plan_persisted(self, profile_http_server):
     app = _build_sleep_plan_app(profile_http_server, profile=UserProfile(), tier="pro")
     plan = make_plan(updated_at=NOW).model_dump(mode="json")

@@ -660,13 +660,18 @@ class SleepPlanSyncData(BaseModel):
 
 
 class SleepPlanSyncRequest(BaseModel):
-  request_type: str = Field(..., description="sync_plans | query_plans")
+  request_type: str = Field(..., description="query_presets | sync_plans | query_plans")
   timestamp: int = Field(..., description="请求发送时间戳（秒级）")
   version: str = Field("1.0")
   data: SleepPlanSyncData
 
   @model_validator(mode='after')
   def validate_data_by_request_type(self):
+    if self.request_type == "query_presets":
+      if self.data.plans:
+        raise ValueError("query_presets does not accept plans")
+      # Missing and invalid JWTs are both handled as 401 by the HTTP route.
+      return self
     if self.data.jwt_token is None and self.data.uid is None:
       raise ValueError("uid or jwt_token must be provided")
     if self.request_type == "sync_plans":

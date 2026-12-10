@@ -119,8 +119,7 @@ def explore_input_fingerprint(profile: UserProfile, language: str) -> str:
     "sleep_data": [r.model_dump(mode="json") for r in profile.sleep_data],
     "behaviors": profile.behaviors,
     "mindora_record": profile.mindora_record,
-    # 账号级计划（active 那条）：目标时长变了，goal_achieved 与时长分都会变，
-    # 必须进指纹，否则改目标当天的缓存文案不会刷新
+    # 计划仍可影响完成度和建议文案，分析得分使用固定时长口径。
     "sleep_plan": _active_plan_digest(profile),
   }
   return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

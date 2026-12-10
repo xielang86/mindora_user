@@ -1174,6 +1174,16 @@ class UserServer:
       req = SleepPlanSyncRequest.model_validate(body)
       request_type = req.request_type
       d = req.data
+      if request_type == "query_presets":
+        # The catalog requires a user JWT even in debug mode. A supplied UID
+        # alone must not grant access.
+        uid = self._parse_for_uid(d) if d.jwt_token else None
+        if not isinstance(uid, str) or not uid.strip():
+          status = 401
+          return web.json_response(InvalidOrExpiredTokenResp().model_dump(), status=status)
+        data = await self._run_query(sleep_plan_service.query_presets, d.language)
+        status = 200
+        return web.json_response({"code": 0, "msg": "ok", "data": data})
       uid = self._parse_for_uid(d)
       # 白名单式摘要，不写 JWT、完整计划内容或自定义名称。
       summary = {

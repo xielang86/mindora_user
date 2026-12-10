@@ -56,3 +56,19 @@ def test_score_only_legacy_row_does_not_impersonate_new_score():
   assert (row.sleep_quality, row.soe, row.sleep_arch_index, row.night_var_index) == (None,) * 4
   assert row.score_version == UNAVAILABLE_SCORE_VERSION
   assert score_cache_ready(profile)
+
+
+def test_previous_plan_dependent_score_cache_is_recomputed():
+  row = _night(1790208000, minutes=510)
+  row.sleep_quality = 60
+  row.sleep_arch_index = 60
+  row.score_version = "mindora-score-v3-draft-5"
+  row.index_version = "mindora-insight-v3-draft-6"
+  row.score_details = {"score": 60, "duration_target_source": "personal"}
+  profile = UserProfile(sleep_data=[row])
+
+  assert not score_cache_ready(profile)
+  assert refresh_score_cache(profile)
+  assert score_cache_ready(profile)
+  assert row.score_details["dimension_scores"]["duration"] == 100
+  assert row.sleep_arch_index == 100

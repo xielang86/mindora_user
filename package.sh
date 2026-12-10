@@ -70,6 +70,7 @@ PACKAGES=(
 REQUIRED_PACKAGE_FILES=(common/languages.py common/sleep_copy.py)
 READ_ONLY_DATA=(
   data/languages.json             # 睡眠文案语言配置
+  data/sleep_plan_presets.json     # App 与硬件共享的官方睡眠计划目录
   data/sleep_copy.json            # 按规范离线编译的睡眠文案库
   data/reco_candidates.json       # SOP 推荐候选集
   data/content_tags/recommendation_rules.json
