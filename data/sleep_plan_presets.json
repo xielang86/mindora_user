@@ -1,0 +1,182 @@
+{
+  "catalog_version": 1,
+  "presets": [
+    {
+      "kind": "habit_formation",
+      "cycle": {
+        "type": "fixed_daily",
+        "days_count": 21
+      },
+      "i18n": {
+        "de": {
+          "title": "Schlafgewohnheit aufbauen",
+          "summary": "21-Tage-Gewohnheitstraining",
+          "description": "Bauen Sie in 21 Tagen eine stabile, nachhaltige Schlafgewohnheit auf. Ein regelmäßiger Rhythmus stabilisiert Ihren Schlafrhythmus und verbessert die Schlafqualität."
+        },
+        "en": {
+          "title": "Sleep Habit Builder",
+          "summary": "21-Day Habit Program",
+          "description": "Build consistent, lasting sleep habits over 21 days.\nA regular sleep schedule can help maintain a healthy sleep rhythm and improve sleep quality."
+        },
+        "es": {
+          "title": "Formación de hábito de sueño",
+          "summary": "Entrenamiento de hábito de 21 días",
+          "description": "Construye un hábito de sueño estable y sostenible en 21 días. Una rutina regular ayuda a estabilizar tu ritmo de sueño y mejora su calidad."
+        },
+        "fr": {
+          "title": "Formation d'une habitude de sommeil",
+          "summary": "Entraînement de 21 jours",
+          "description": "Développez une habitude de sommeil stable et durable en 21 jours. Une routine régulière stabilise votre rythme de sommeil et améliore sa qualité."
+        },
+        "id": {
+          "title": "Membangun Kebiasaan Tidur",
+          "summary": "Pelatihan kebiasaan 21 hari",
+          "description": "Bangun kebiasaan tidur yang stabil dan berkelanjutan dalam 21 hari. Rutinitas teratur membantu menstabilkan ritme tidur dan meningkatkan kualitas tidur."
+        },
+        "it": {
+          "title": "Formazione dell'abitudine al sonno",
+          "summary": "Allenamento di 21 giorni",
+          "description": "Costruisci un'abitudine al sonno stabile e sostenibile in 21 giorni. Una routine regolare stabilizza il ritmo del sonno e ne migliora la qualità."
+        },
+        "ja": {
+          "title": "睡眠習慣づくり",
+          "summary": "21日間の習慣トレーニング",
+          "description": "21日間で安定した持続可能な睡眠習慣を築きます。規則正しい生活リズムは睡眠リズムを安定させ、睡眠の質を高めます。"
+        },
+        "ko": {
+          "title": "수면 습관 만들기",
+          "summary": "21일 습관 트레이닝",
+          "description": "21일 동안 안정적이고 지속 가능한 수면 습관을 만들어 보세요. 규칙적인 생활은 수면 리듬을 안정시키고 수면의 질을 높여줍니다."
+        },
+        "zh-hans": {
+          "title": "睡眠习惯养成",
+          "summary": "21天习惯训练",
+          "description": "帮助你用21天建立稳定、可持续的睡眠习惯。规律作息有助于稳定睡眠节律，提升睡眠质量。"
+        },
+        "zh-hant": {
+          "title": "睡眠習慣養成",
+          "summary": "21天習慣訓練",
+          "description": "幫助你用21天建立穩定、可持續的睡眠習慣。規律作息有助於穩定睡眠節律，提升睡眠品質。"
+        }
+      }
+    },
+    {
+      "kind": "jet_lag",
+      "cycle": {
+        "type": "fixed_daily",
+        "days_count": 7
+      },
+      "i18n": {
+        "de": {
+          "title": "Jetlag-Korrektur",
+          "summary": "7-Tage-Schlafanpassung",
+          "description": "Verschieben Sie Ihre Schlaf- und Wachzeiten über 7 Tage schrittweise, um sich schnell an eine neue Zeitzone anzupassen."
+        },
+        "en": {
+          "title": "Jet Lag Reset",
+          "summary": "7-Day Sleep Adjustment",
+          "description": "Gradually adjust your bedtime and wake-up time over 7 days to adapt to your target time zone.\nEase into a new sleep schedule to help reduce sleep disruptions caused by time zone changes."
+        },
+        "es": {
+          "title": "Corrección del jet lag",
+          "summary": "Ajuste de sueño de 7 días",
+          "description": "Ajusta gradualmente tus horarios de sueño y vigilia durante 7 días para adaptarte rápidamente a una nueva zona horaria."
+        },
+        "fr": {
+          "title": "Correction du décalage horaire",
+          "summary": "Ajustement de 7 jours",
+          "description": "Décalez progressivement vos heures de sommeil et de réveil sur 7 jours pour vous adapter rapidement à un nouveau fuseau horaire."
+        },
+        "id": {
+          "title": "Koreksi Jet Lag",
+          "summary": "Penyesuaian tidur 7 hari",
+          "description": "Sesuaikan waktu tidur dan bangun secara bertahap selama 7 hari untuk cepat beradaptasi dengan zona waktu baru."
+        },
+        "it": {
+          "title": "Correzione del jet lag",
+          "summary": "Adattamento di 7 giorni",
+          "description": "Sposta gradualmente gli orari di sonno e veglia in 7 giorni per adattarti rapidamente a un nuovo fuso orario."
+        },
+        "ja": {
+          "title": "時差調整",
+          "summary": "7日間の睡眠調整",
+          "description": "7日間かけて就寝・起床時間を段階的に調整し、新しいタイムゾーンに素早く適応します。"
+        },
+        "ko": {
+          "title": "시차 교정",
+          "summary": "7일 수면 조정",
+          "description": "7일에 걸쳐 취침 및 기상 시간을 점진적으로 조정하여 새로운 시간대에 빠르게 적응합니다."
+        },
+        "zh-hans": {
+          "title": "时差修正",
+          "summary": "7天睡眠调整",
+          "description": "帮助你用7天逐步调整入睡与起床时间，适应目标时区。循序调整作息节律，减轻跨时区带来的睡眠不适。"
+        },
+        "zh-hant": {
+          "title": "時差矯正",
+          "summary": "7天睡眠調整",
+          "description": "幫助你在7天內逐步調整入睡與起床時間，快速適應新的時區節律。"
+        }
+      }
+    },
+    {
+      "kind": "anxiety_relief",
+      "cycle": {
+        "type": "fixed_daily",
+        "days_count": 14
+      },
+      "i18n": {
+        "de": {
+          "title": "Angstlinderung",
+          "summary": "14 Tage Entspannung vor dem Schlafen",
+          "description": "Ein 14-tägiges Entspannungsprogramm vor dem Schlafen, das die Angst vor dem Einschlafen lindert und Ihnen hilft, sich leichter zu entspannen."
+        },
+        "en": {
+          "title": "Stress Reset",
+          "summary": "14-Day Bedtime Wind-Down",
+          "description": "Build a consistent bedtime relaxation routine over 14 days.\nStress-relief exercises help ease anxiety-related difficulties falling asleep."
+        },
+        "es": {
+          "title": "Alivio de la ansiedad",
+          "summary": "Relajación de 14 días antes de dormir",
+          "description": "Un programa de relajación de 14 días antes de dormir para aliviar la ansiedad previa al sueño y ayudarte a relajarte más fácilmente."
+        },
+        "fr": {
+          "title": "Soulagement de l'anxiété",
+          "summary": "Relaxation de 14 jours avant le coucher",
+          "description": "Un programme de relaxation de 14 jours avant le coucher pour apaiser l'anxiété et faciliter l'endormissement."
+        },
+        "id": {
+          "title": "Pemulihan Kecemasan",
+          "summary": "Relaksasi 14 hari sebelum tidur",
+          "description": "Program relaksasi 14 hari sebelum tidur untuk meredakan kecemasan sebelum tidur dan membantu Anda lebih mudah rileks."
+        },
+        "it": {
+          "title": "Sollievo dall'ansia",
+          "summary": "Rilassamento di 14 giorni prima di dormire",
+          "description": "Un programma di rilassamento di 14 giorni prima di dormire per alleviare l'ansia pre-sonno e aiutarti a rilassarti più facilmente."
+        },
+        "ja": {
+          "title": "不安解消",
+          "summary": "14日間の就寝前リラックス",
+          "description": "14日間の就寝前リラックストレーニングで、入眠前の不安を和らげ、よりリラックスして眠りにつけるようサポートします。"
+        },
+        "ko": {
+          "title": "불안 완화",
+          "summary": "14일 취침 전 이완",
+          "description": "14일간의 취침 전 이완 훈련으로 잠들기 전 불안감을 완화하고 더 편안하게 잠들 수 있도록 돕습니다."
+        },
+        "zh-hans": {
+          "title": "焦虑修复",
+          "summary": "14天睡前减压",
+          "description": "帮助你用14天建立稳定的睡前放松节奏。通过减压训练，缓解焦虑引起的入睡困难。"
+        },
+        "zh-hant": {
+          "title": "焦慮修復",
+          "summary": "14天睡前減壓",
+          "description": "透過14天的睡前減壓訓練，幫助緩解入睡前的焦慮情緒，更容易放鬆入睡。"
+        }
+      }
+    }
+  ]
+}
