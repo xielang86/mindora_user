@@ -55,6 +55,9 @@ PY_MODULES=(
   sleep_plan_service.py
   profile_query_gate.py
   sop_tag_profile.py
+  playback_service.py
+  recommendation_service.py
+  trending_repository.py
   sop_ranking.py
   content_tags.py
   ops_config.py
@@ -72,6 +75,7 @@ READ_ONLY_DATA=(
   data/languages.json             # 睡眠文案语言配置
   data/sleep_plan_presets.json     # App 与硬件共享的官方睡眠计划目录
   data/sleep_copy.json            # 按规范离线编译的睡眠文案库
+  data/recommendations/trending.default.json
   data/reco_candidates.json       # SOP 推荐候选集
   data/content_tags/recommendation_rules.json
   data/content_tags/sop_source.json
@@ -86,8 +90,10 @@ OPS_FILES=(
   systemd/mindora-user.env.example
   debug_server.py             # 调试页需读取按启动时间轮换的 LLM 日志
   tool/migrate_profile_v2.py   # 停服后用于旧单 key 画像离线迁移与校验
+  tool/leveldb_snapshot.py    # 停服后生成并校验可传输的 LevelDB 快照
   tool/migrate_sleep_scores.py # 睡眠分数离线回填与校验
   tool/rebuild_mindora_records.py # 运营按保留的 plays 与睡眠阶段重建场景记录
+  tool/publish_trending.py
   tool/refresh_user_llm.py    # 管理员触发指定用户的一次 LLM 全量刷新
 )
 

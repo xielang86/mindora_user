@@ -624,9 +624,9 @@ class RecommendationEngine:
             return [by_id[scenario_id] for scenario_id in selected_ids if scenario_id in by_id]
 
         scenarios, _route = _invoke_recommendation(
-            _build_prompt(profile, eligible), _SYSTEM_PROMPT, "sleep_scenario_reco", validate, 2
+            _build_prompt(profile, eligible), _SYSTEM_PROMPT, "sleep_scenario_reco", validate, 3
         )
-        return scenarios if scenarios is not None else list(by_id.values())[:2]
+        return scenarios if scenarios is not None else list(by_id.values())[:3]
 
     @staticmethod
     def generate_sop_reco(profile: UserProfile, candidates: Optional[List[str]] = None,

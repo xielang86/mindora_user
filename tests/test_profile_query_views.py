@@ -1,4 +1,5 @@
 """Fixed query_profile views read only their storage parts and return client fields."""
+import time
 from types import SimpleNamespace
 
 import plyvel
@@ -17,6 +18,8 @@ from analysis_score import INDEX_VERSION
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     monkeypatch.setattr(profile_query_gate, "is_query_allowed", lambda uid: True)
+    monkeypatch.setenv("TRENDING_SOURCE_MODE", "file_only")
+    monkeypatch.delenv("TRENDING_FILE_PATH", raising=False)
     db = plyvel.DB(str(tmp_path / "profiles"), create_if_missing=True)
     repo = ProfileRepository(SimpleNamespace(storage_mode="leveldb", db=db))
     source = UserProfile.model_validate({
@@ -38,6 +41,11 @@ def server(tmp_path, monkeypatch):
             {"timestamp": 2000, "score_version": "mindora-score-unavailable-v1", "index_version": INDEX_VERSION},
         ],
         "behaviors": {"heart_rate": [[1000, 60]]},
+        "mindora_record": {
+            "sleep.pure_music.babbling_brook": [
+                [int(time.time()) - 1000, 900, {"key": "test-session", "completed": True}],
+            ],
+        },
     })
     repo.save("u1", source.model_dump())
     reads = []
@@ -76,13 +84,16 @@ def test_app_view_reads_two_parts_and_only_personal_fields(server, device_type):
     assert body["profile"]["nickname"] == "A"
 
 
-def test_device_view_reads_four_parts_and_omits_avatar_history_and_plan(server):
+def test_device_view_reads_once_and_omits_avatar_history_and_plan(server):
     srv, reads = server
     body = _query(srv, "mindora", sleep_data_count=30, include_behaviors=True,
                   profile_view="app")
     assert reads == [QUERY_PROFILE_PARTS["device"]]
     assert "plans:state" not in reads[0]
-    assert "analysis:context" not in reads[0]
+    assert "analysis:context" in reads[0]  # Needed for the preference list.
+    assert set(body["recommendations"]) == {"smart", "preference", "trending"}
+    assert body["recommendations"]["preference"][0]["stages"][0]["cmd_name"] == "sleep.pure_music.babbling_brook"
+    assert "mindora_record" not in body
     assert set(body) <= DEVICE_TOP_FIELDS
     assert set(body["profile"]) == DEVICE_PROFILE_FIELDS
     assert "avatar_base64" not in body["profile"]

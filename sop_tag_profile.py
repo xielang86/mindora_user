@@ -33,6 +33,8 @@ def rebuild_sop_tag_profile(profile):
         command = canonical_cmd(cmd)
         content = catalog.get(command)
         for record in records:
+            if len(record) > 2 and not record[2].get("sleep_associated", False):
+                continue
             try:
                 timestamp = int(record[0])
             except (ValueError, TypeError, IndexError, OverflowError):

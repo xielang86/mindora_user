@@ -97,6 +97,8 @@ def exploration_candidate(ranking, uid, now):
 
 
 def rank_sops(profile, commands, *, now=None):
+    from playback_service import from_records
+    behavior_counts = from_records(profile.mindora_record, now=int(time.time()) if now is None else now)["counts"]
     config = rules()
     feedback = recent_play_feedback(profile, int(time.time()) if now is None else now)
     play_config = config["play_feedback"]
@@ -188,11 +190,14 @@ def rank_sops(profile, commands, *, now=None):
             short_penalty *= short_plays / counts["plays"]
             evidence.append({"type": "repeated_short_play", "short_plays": short_plays,
                              "recorded_plays": counts["plays"]})
-        historical = preference_score + outcome_score - penalty - short_penalty
+        playback_counts = behavior_counts.get(canonical_cmd(command), {})
+        behavior_bonus = min(12, 2 * math.log2(1 + playback_counts.get("valid_count", 0))
+                             + 4 * math.log2(1 + playback_counts.get("completed_count", 0)))
+        historical = preference_score + outcome_score + behavior_bonus - penalty - short_penalty
         rows.append({"cmd_name": command, "annotated": content is not None,
                      "recent_plays": counts["plays"],
                      "score": round(historical + goal_score, 4), "historical_score": round(historical, 4),
-                     "components": {"profile_goal": goal_score, "explicit_preference": round(preference_score, 4),
+                     "components": {"behavior_bonus": round(behavior_bonus, 4), "profile_goal": goal_score, "explicit_preference": round(preference_score, 4),
                                     "outcome_association": round(outcome_score, 4), "risk_penalty": penalty,
                                     "short_play_penalty": round(short_penalty, 4)},
                      "matched_tags": sorted(matched), "evidence": evidence})

@@ -197,6 +197,7 @@ class UserProfileServ:
     data = profile.model_dump(mode="json")
     # Preserve forward/legacy JSON fields ignored by typed DTO validation.
     data.update(getattr(profile, "_storage_top_extra", {}))
+    data.pop("playback_state", None)
     if isinstance(data.get("profile"), dict):
       data["profile"].update(getattr(profile, "_storage_profile_extra", {}))
     return data
@@ -802,11 +803,15 @@ class UserProfileServ:
         except (IndexError, TypeError, ValueError, OverflowError):
           old_duration = 0
         if duration > old_duration:
-          record[existing] = (ts, duration)
+          record[existing] = (ts, duration, *record[existing][2:])
+      if existing is not None and len(record[existing]) > 2:
+        record[existing][2]["sleep_associated"] = True
       # keep the list sorted by timestamp and cap the length
       record.sort(key=lambda x: x[0])
-      if len(record) > UserProfileServ.MAX_BEHAVIOR_LEN:
-        record[:] = record[-UserProfileServ.MAX_BEHAVIOR_LEN:]
+      cutoff = time.time() - 30 * 86400
+      historical = [row for row in record if row[0] < cutoff]
+      recent = [row for row in record if row[0] >= cutoff]
+      record[:] = historical[-UserProfileServ.MAX_BEHAVIOR_LEN:] + recent
 
   # -------------------- 场景统计 --------------------
   @staticmethod
@@ -826,6 +831,8 @@ class UserProfileServ:
       total_duration = 0
       count = 0
       for entry in records:
+        if len(entry) > 2 and not entry[2].get("sleep_associated", False):
+          continue
         if isinstance(entry, (list, tuple)) and len(entry) >= 1:
           try:
             ts = int(entry[0])
@@ -864,6 +871,8 @@ class UserProfileServ:
       if not isinstance(records, list) or not records:
         continue
       for entry in records:
+        if len(entry) > 2 and not entry[2].get("sleep_associated", False):
+          continue
         if isinstance(entry, (list, tuple)) and len(entry) >= 1:
           try:
             ts = int(entry[0])
@@ -946,6 +955,8 @@ class UserProfileServ:
       short_id = short_scene_id(scene_id)
       scene_name = short_id.replace("_", " ").title()
       for entry in records:
+        if len(entry) > 2 and not entry[2].get("sleep_associated", False):
+          continue
         if isinstance(entry, (list, tuple)) and len(entry) >= 1:
           try:
             ts = int(entry[0])
@@ -1304,6 +1315,8 @@ class UserProfileServ:
       self._note_request_meta(new_profile, timezone, language)
       self._apply_health_schema_update(new_profile, new_profile, health_schema_version, timezone, purge=False)
       self._synthesize_sleep_data(new_profile)
+      from playback_service import merge_records
+      new_profile.mindora_record = merge_records(new_profile.mindora_record, (new_profile.behaviors or {}).get("plays", []))
       self._update_mindora_record(new_profile)
       self._update_scene_stats(new_profile)
       self._update_night_hr_range(new_profile)
@@ -1342,6 +1355,8 @@ class UserProfileServ:
 
     # Associate retained plays after sleep_data is merged, including plays
     # received before the corresponding sleep stages.
+    from playback_service import merge_records
+    profile.mindora_record = merge_records(profile.mindora_record, (new_profile.behaviors or {}).get("plays", []))
     self._update_mindora_record(profile)
     self._update_scene_stats(profile)
     self._update_night_hr_range(profile)
@@ -1522,6 +1537,9 @@ class UserProfileServ:
         # A new preference was saved while the model was running.
         weekly = None
         sleep_insight = analysis_reports = bedtime_advice = None
+      from playback_service import from_records
+      if from_records(profile.mindora_record)["fingerprint"] != from_records(llm_profile.mindora_record)["fingerprint"]:
+        sleep_scenarios = standard_sop = None
       if sleep_scenarios is not None:
         profile.sleep_scenarios_reco = sleep_scenarios
       if standard_sop is not None:

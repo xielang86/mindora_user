@@ -1,3 +1,4 @@
+from typing import Literal
 from typing import Dict, List, Tuple, Any, Optional
 import time
 
@@ -797,7 +798,7 @@ class UserProfile(BaseModel):
     }
   )
 
-  mindora_record: Dict[str, List[Tuple[Any, Any]]] = Field(
+  mindora_record: Dict[str, List[Tuple[Any, ...]]] = Field(
     default_factory=lambda: {
       "sleep.scene.cocos_island_moonlight": [], 
       "sleep.scene.amalfi_breeze": [],
@@ -839,6 +840,8 @@ class UserProfile(BaseModel):
 
 
 class ProfileData(BaseModel):
+  reco_category: Literal["smart", "preference", "trending"] = "smart"
+  reco_limit: int = Field(3, ge=1, le=20)
   uid: Optional[str] = Field(None, description="uid, just for debug")
   jwt_token: str | None = Field(None, description="JWT token，in wan should be fixed")
   device_id: Optional[str] = Field(

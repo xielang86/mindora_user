@@ -61,9 +61,13 @@ def get_http_status(resp: BaseResponse):
   return status
 
 
+# Schema v6 stores mindora_record in analysis:context. Include it in the
+# same snapshot when building preference recommendations.
+PREFERENCE_HISTORY_PART = "analysis:context"
+RECOMMENDATION_CATEGORIES = ("smart", "preference", "trending")
 QUERY_PROFILE_PARTS = {
   "app": frozenset({"profile:details", "profile:avatar"}),
-  "device": DEVICE_PARTS,
+  "device": DEVICE_PARTS | {PREFERENCE_HISTORY_PART},
 }
 QUERY_PROFILE_VIEW_BY_DEVICE_TYPE = {
   None: "app",  # 当前 iOS 查询尚未发送 device_type
@@ -81,6 +85,7 @@ DEVICE_TOP_FIELDS = frozenset({
   "revision", "profile", "basic_info", "uid_emb", "long_term_profile",
   "sleep_data", "sleep_analysis", "analysis_reports", "bedtime_advice",
   "sleep_scenarios_reco", "standard_sop_reco", "sleep_health", "sleep_mode",
+  "recommendations", "recommendation_status",
 })
 assert all(parts <= PARTS for parts in QUERY_PROFILE_PARTS.values())
 
@@ -351,6 +356,9 @@ class UserServer:
     """
     from sleep_session_builder import resolve_sleep_onset, resolve_sleep_onset_efficiency
     profile_dict = profile.model_dump()
+    profile_dict.pop("playback_state", None)
+    if isinstance(profile_dict.get("mindora_record"), dict):
+      profile_dict["mindora_record"] = {cmd: [row[:2] for row in rows] for cmd, rows in profile_dict["mindora_record"].items()}
     profile_dict.pop("weekly_sleep_copy", None)
     if profile_dict.get("bedtime_advice"):
       profile_dict["bedtime_advice"].pop("llm_used", None)
@@ -441,12 +449,15 @@ class UserServer:
         code=400, msg="unsupported device_type for query_profile",
         request_type=request.request_type, data=None,
       )
-    profile = self.user_serv.get_profile(uid, QUERY_PROFILE_PARTS[view]) if view != "all" else self.user_serv.get_profile(uid)
+    parts = QUERY_PROFILE_PARTS.get(view)
+    if view == "app" and request.data.reco_category == "preference":
+      parts = parts | {PREFERENCE_HISTORY_PART}
+    profile = self.user_serv.get_profile(uid, parts) if parts is not None else self.user_serv.get_profile(uid)
     if profile:
       from sleep_score_cache import score_cache_ready
       if profile.sleep_data and not score_cache_ready(profile):
         if self.user_serv.refresh_score_cache_for_uid(uid):
-          profile = self.user_serv.get_profile(uid, QUERY_PROFILE_PARTS[view]) if view != "all" else self.user_serv.get_profile(uid)
+          profile = self.user_serv.get_profile(uid, parts) if parts is not None else self.user_serv.get_profile(uid)
       logging.debug("profile found uid=%s", uid)
       if view == "app":
         details = profile.profile.model_dump() if profile.profile is not None else None
@@ -473,6 +484,37 @@ class UserServer:
             profile_dict["analysis_reports"] = {
               "analysis_sleep_day": profile_dict["analysis_reports"].get("analysis_sleep_day", [])
             }
+      selected_category = request.data.reco_category
+      categories = RECOMMENDATION_CATEGORIES if view == "device" else ()
+      if not categories and selected_category != "smart":
+        categories = (selected_category,)
+      if categories:
+        from recommendation_service import RecommendationService
+        from llm.reco import _build_sop_reco_scenario
+
+        if not hasattr(self, "_recommendation_service"):
+          self._recommendation_service = RecommendationService()
+        groups, statuses = {}, {}
+        for category in categories:
+          result = self._recommendation_service.query(
+            profile, category=category, limit=request.data.reco_limit,
+          )
+          groups[category] = [
+            row.get("scenario") or _build_sop_reco_scenario(row["cmd"]).model_dump(mode="json")
+            for row in result["items"]
+          ]
+          statuses[category] = result["status"]
+        if view == "device":
+          profile_dict["recommendations"] = groups
+          profile_dict["recommendation_status"] = statuses
+        if selected_category != "smart":
+          profile_dict["standard_sop_reco"] = groups[selected_category]
+          profile_dict["sleep_scenarios_reco"] = groups[selected_category]
+          profile_dict["reco_category"] = selected_category
+          profile_dict["reco_status"] = statuses[selected_category]
+      for field in ("standard_sop_reco", "sleep_scenarios_reco"):
+        if field in profile_dict:
+          profile_dict[field] = (profile_dict[field] or [])[:request.data.reco_limit]
       return ProfileResponse(code=0, msg="succ", request_type=request.request_type, data={"user_profile": profile_dict})
     else:
       logging.warning("uid=%s query not found request=%s", uid, self._request_for_log(request))
@@ -699,7 +741,9 @@ class UserServer:
     ))
     language_changed = getattr(profile, "_account_language_changed", False)
     feedback_due = (skip_reco is None and Config.ENABLE_SLEEP_RECO
-                    and short_play_refresh_due(profile, int(time.time())))
+                    and (short_play_refresh_due(profile, int(time.time())) or (
+                        bool(profile and any(rows and rows[-1][0] > (profile.sop_recommendation_details or {}).get("generated_at", 0) for rows in profile.mindora_record.values()))
+                        and time.time() - (profile.sop_recommendation_details or {}).get("generated_at", 0) >= 21600)))
     run_reco = skip_reco is False or (skip_reco is None and (auto_needed or feedback_due))
     run_analysis = language_changed or skip_analysis is False or (auto_needed and skip_analysis is not True)
     if not (run_reco or run_analysis or run_advice):
