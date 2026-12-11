@@ -27,7 +27,7 @@ from common.sleep_copy import apply_analysis_copy
 from config import Config
 from common.jwt_keys import verify_token
 from profile_service import UserProfileServ
-from sop_ranking import short_play_refresh_due
+from playback_service import recommendation_refresh_due
 from profile_repository import PARTS, DEVICE_PARTS
 from user_profile import (
   UserProfile, ProfileRequest, ProfileResponse, ProfileData,
@@ -61,13 +61,10 @@ def get_http_status(resp: BaseResponse):
   return status
 
 
-# Schema v6 stores mindora_record in analysis:context. Include it in the
-# same snapshot when building preference recommendations.
-PREFERENCE_HISTORY_PART = "analysis:context"
 RECOMMENDATION_CATEGORIES = ("smart", "preference", "trending")
 QUERY_PROFILE_PARTS = {
   "app": frozenset({"profile:details", "profile:avatar"}),
-  "device": DEVICE_PARTS | {PREFERENCE_HISTORY_PART},
+  "device": DEVICE_PARTS,
 }
 QUERY_PROFILE_VIEW_BY_DEVICE_TYPE = {
   None: "app",  # 当前 iOS 查询尚未发送 device_type
@@ -357,6 +354,7 @@ class UserServer:
     from sleep_session_builder import resolve_sleep_onset, resolve_sleep_onset_efficiency
     profile_dict = profile.model_dump()
     profile_dict.pop("playback_state", None)
+    profile_dict.pop("playback_recommendations", None)
     if isinstance(profile_dict.get("mindora_record"), dict):
       profile_dict["mindora_record"] = {cmd: [row[:2] for row in rows] for cmd, rows in profile_dict["mindora_record"].items()}
     profile_dict.pop("weekly_sleep_copy", None)
@@ -451,7 +449,7 @@ class UserServer:
       )
     parts = QUERY_PROFILE_PARTS.get(view)
     if view == "app" and request.data.reco_category == "preference":
-      parts = parts | {PREFERENCE_HISTORY_PART}
+      parts = parts | {"device:derived"}
     profile = self.user_serv.get_profile(uid, parts) if parts is not None else self.user_serv.get_profile(uid)
     if profile:
       from sleep_score_cache import score_cache_ready
@@ -715,11 +713,11 @@ class UserServer:
     skip_reco: Optional[bool],
     skip_analysis: Optional[bool],
   ) -> None:
-    """三态开关 + 醒后自动触发的决策层。
+    """播放记录更新触发每日推荐刷新，睡眠分析独立调度。
 
     skip_* 语义：True=客户端要求跳过；False=客户端要求立即强制（跳过防抖）；
     None=服务端自动。有未分析的新夜晚且活跃门通过时预生成分析；
-    当前推荐有新的重复短播时，也可独立刷新推荐。自动任务带防抖。
+    推荐受持久化的每日刷新状态约束，自动任务带防抖。
     """
     auto_needed, newest_ts = False, None
     if Config.LLM_ANALYSIS_AUTO_TRIGGER:
@@ -740,11 +738,9 @@ class UserServer:
       or (llm.enabled and decide_weekly_sleep_copy(profile, int(time.time())) is not None)
     ))
     language_changed = getattr(profile, "_account_language_changed", False)
-    feedback_due = (skip_reco is None and Config.ENABLE_SLEEP_RECO
-                    and (short_play_refresh_due(profile, int(time.time())) or (
-                        bool(profile and any(rows and rows[-1][0] > (profile.sop_recommendation_details or {}).get("generated_at", 0) for rows in profile.mindora_record.values()))
-                        and time.time() - (profile.sop_recommendation_details or {}).get("generated_at", 0) >= 21600)))
-    run_reco = skip_reco is False or (skip_reco is None and (auto_needed or feedback_due))
+    feedback_due = bool(profile and Config.ENABLE_SLEEP_RECO
+                        and recommendation_refresh_due(profile, int(time.time())))
+    run_reco = skip_reco is not True and feedback_due
     run_analysis = language_changed or skip_analysis is False or (auto_needed and skip_analysis is not True)
     if not (run_reco or run_analysis or run_advice):
       return
@@ -756,7 +752,7 @@ class UserServer:
     options = {}
     if run_advice and not run_reco and (not run_analysis or not Config.ENABLE_LLM):
       options["advice_only"] = True
-    if language_changed:
+    if language_changed or run_reco:
       options["bypass_cooldown"] = True
     await self._schedule_llm_update_if_needed(uid, not run_reco, not run_analysis, delay=delay, **options)
 

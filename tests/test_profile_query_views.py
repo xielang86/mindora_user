@@ -1,5 +1,4 @@
 """Fixed query_profile views read only their storage parts and return client fields."""
-import time
 from types import SimpleNamespace
 
 import plyvel
@@ -41,10 +40,9 @@ def server(tmp_path, monkeypatch):
             {"timestamp": 2000, "score_version": "mindora-score-unavailable-v1", "index_version": INDEX_VERSION},
         ],
         "behaviors": {"heart_rate": [[1000, 60]]},
-        "mindora_record": {
-            "sleep.pure_music.babbling_brook": [
-                [int(time.time()) - 1000, 900, {"key": "test-session", "completed": True}],
-            ],
+        "playback_recommendations": {
+            "day": "2026-12-11", "generated_at": 1796947200,
+            "items": [{"cmd": "sleep.pure_music.babbling_brook", "completed_count": 1}],
         },
     })
     repo.save("u1", source.model_dump())
@@ -90,7 +88,8 @@ def test_device_view_reads_once_and_omits_avatar_history_and_plan(server):
                   profile_view="app")
     assert reads == [QUERY_PROFILE_PARTS["device"]]
     assert "plans:state" not in reads[0]
-    assert "analysis:context" in reads[0]  # Needed for the preference list.
+    assert "analysis:context" not in reads[0]
+    assert "playback_recommendations" not in body
     assert set(body["recommendations"]) == {"smart", "preference", "trending"}
     assert body["recommendations"]["preference"][0]["stages"][0]["cmd_name"] == "sleep.pure_music.babbling_brook"
     assert "mindora_record" not in body

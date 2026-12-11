@@ -4,7 +4,12 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from playback_service import update, preference, WINDOW, merge_records, from_records
+from types import SimpleNamespace
+from playback_service import (
+    update, preference, WINDOW, merge_records, from_records,
+    build_preference_snapshot, recommendation_refresh_due, records_fingerprint,
+)
+from recommendation_service import RecommendationService
 from trending_repository import validate, TrendingRepository, DEFAULT_FILE
 from unittest.mock import patch
 
@@ -47,6 +52,24 @@ class PlaybackTests(unittest.TestCase):
         records = merge_records({CMD: [(NOW-1000, 500)]}, [event()], NOW)
         self.assertEqual(len(records[CMD]), 1)
         self.assertTrue(records[CMD][0][2]['completed'])
+
+    def test_daily_snapshot_served_until_next_refresh(self):
+        records = merge_records({}, [event()], NOW)
+        profile = SimpleNamespace(playback_recommendations={"dirty": True})
+        self.assertTrue(recommendation_refresh_due(profile, NOW))
+        profile.playback_recommendations = build_preference_snapshot(records, NOW)
+
+        newer = merge_records(records, [event(session_id="s2")], NOW)
+        self.assertNotEqual(records_fingerprint(records), records_fingerprint(newer))
+        profile.playback_recommendations["dirty"] = True
+        self.assertFalse(recommendation_refresh_due(profile, NOW))
+        self.assertTrue(recommendation_refresh_due(profile, NOW + 86400))
+
+        result = RecommendationService().query(profile, category="preference", limit=3)
+        self.assertEqual(result["items"][0]["completed_count"], 1)
+        profile.playback_recommendations = build_preference_snapshot(newer, NOW + 86400)
+        result = RecommendationService().query(profile, category="preference", limit=3)
+        self.assertEqual(result["items"][0]["completed_count"], 2)
 
     def test_builtin_and_invalid(self):
         validate(json.loads(DEFAULT_FILE.read_text()))

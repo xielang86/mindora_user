@@ -716,6 +716,7 @@ class UserProfile(BaseModel):
 
   # 新增：存储推荐的助眠候选方案
   sleep_scenarios_reco: Optional[List[SleepScenario]] = Field(default_factory=list, description="推荐的候选助眠流程列表")
+  playback_recommendations: Dict[str, Any] = Field(default_factory=dict, description="Internal daily recommendation refresh state")
   standard_sop_reco: List[SleepScenario] = Field(default_factory=list, description="推荐的标准SOP流程列表")
 
   @field_validator("standard_sop_reco", mode="before")

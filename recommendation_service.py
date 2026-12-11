@@ -3,7 +3,6 @@
 from typing import Literal
 
 from content_tags import canonical_cmd, catalog_by_command
-from playback_service import from_records, preference
 from trending_repository import TrendingRepository
 
 
@@ -15,11 +14,11 @@ class RecommendationService:
         if category == "trending":
             result = self.trending.get()
         elif category == "preference":
-            state = from_records(profile.mindora_record)
-            items = preference(state)
+            state = profile.playback_recommendations
+            items = state.get("items", [])
             result = {
-                "revision": state["fingerprint"],
-                "generated_at": state["generated_at"],
+                "revision": state.get("generated_at", 0),
+                "generated_at": state.get("generated_at"),
                 "window_days": 30,
                 "items": items,
                 "status": "available" if items else "insufficient_history",

@@ -43,6 +43,7 @@ from user_profile import (
   bedtime_advice_due,
 )
 from sop_tag_profile import rebuild_sop_tag_profile, sop_play_events
+from playback_service import build_preference_snapshot, recommendation_refresh_due, records_fingerprint
 
 run_dir = os.getenv("RUN_DIR") or os.path.dirname(os.path.abspath(__file__))
 
@@ -1282,6 +1283,7 @@ class UserProfileServ:
 
     Returns the profile object that should be saved.
     """
+    previous_history = records_fingerprint(profile.mindora_record) if profile is not None else None
     # 版本登记时区独立保存，切换请求时区不能把已迁移数据重新误认为 v1。
     if profile is not None and not profile.health_sync_timezone:
       profile.health_sync_timezone = profile.last_request_timezone or timezone or "UTC"
@@ -1324,6 +1326,8 @@ class UserProfileServ:
       refresh_score_cache(new_profile)
       self._update_best_scene_by_sleep_quality(new_profile)
       rebuild_sop_tag_profile(new_profile)
+      if any(new_profile.mindora_record.values()):
+        new_profile.playback_recommendations["dirty"] = True
       return new_profile
 
     # just replace, if need
@@ -1364,6 +1368,8 @@ class UserProfileServ:
     refresh_score_cache(profile)
     self._update_best_scene_by_sleep_quality(profile)
     rebuild_sop_tag_profile(profile)
+    if records_fingerprint(profile.mindora_record) != previous_history:
+      profile.playback_recommendations["dirty"] = True
     return profile
 
   def _apply_llm_update(
@@ -1379,13 +1385,11 @@ class UserProfileServ:
     推荐（sleep_reco）与睡眠分析（insight/analysis cache）是两条独立逻辑，
     由各自的 skip 开关单独控制，互不影响。
     """
-    if not skip_sleep_scenarios_reco_update:
+    now = int(time.time())
+    if not skip_sleep_scenarios_reco_update and recommendation_refresh_due(profile, now):
       profile.sleep_scenarios_reco = self.calc_sleep_reco(uid, profile, old_profile)
       profile.standard_sop_reco = self.calc_standard_sop_reco(uid, profile, old_profile)
-    elif not profile.standard_sop_reco:
-      # make sure we never leave standard_sop_reco empty just because the
-      # sleep-scenarios skip flag is set
-      profile.standard_sop_reco = self.calc_standard_sop_reco(uid, profile, old_profile)
+      profile.playback_recommendations = build_preference_snapshot(profile.mindora_record, now)
 
     if not skip_sleep_analysis_update:
       sleep_insight = self.calc_sleep_insight(uid, profile)
@@ -1494,6 +1498,10 @@ class UserProfileServ:
       if profile is None:
         logging.warning(f"skip llm update: profile not found for uid={uid}")
         return False
+      reco_now = int(time.time())
+      refresh_recommendations = not skip_sleep_scenarios_reco_update and (
+        force or recommendation_refresh_due(profile, reco_now)
+      )
       old_profile = profile.model_copy(deep=True)
       llm_profile = profile.model_copy(deep=True)
       weekly = None
@@ -1504,12 +1512,10 @@ class UserProfileServ:
           profile.weekly_sleep_copy = [*profile.weekly_sleep_copy, weekly][-WEEKLY_HISTORY_LIMIT:]
           self.save_profile(uid, profile)
 
-    if skip_sleep_scenarios_reco_update:
-      sleep_scenarios = None
-      standard_sop = None
-    else:
+    if refresh_recommendations:
       sleep_scenarios = self.calc_sleep_reco(uid, llm_profile, old_profile)
       standard_sop = self.calc_standard_sop_reco(uid, llm_profile, old_profile)
+      preference_snapshot = build_preference_snapshot(llm_profile.mindora_record, reco_now)
 
     if skip_sleep_analysis_update:
       sleep_insight = None
@@ -1537,17 +1543,13 @@ class UserProfileServ:
         # A new preference was saved while the model was running.
         weekly = None
         sleep_insight = analysis_reports = bedtime_advice = None
-      from playback_service import from_records
-      if from_records(profile.mindora_record)["fingerprint"] != from_records(llm_profile.mindora_record)["fingerprint"]:
-        sleep_scenarios = standard_sop = None
-      if sleep_scenarios is not None:
+      if refresh_recommendations and (force or recommendation_refresh_due(profile, reco_now)):
+        # If playback arrived during generation, keep it pending for the next daily refresh.
+        preference_snapshot["dirty"] = profile.mindora_record != llm_profile.mindora_record
         profile.sleep_scenarios_reco = sleep_scenarios
-      if standard_sop is not None:
         profile.standard_sop_reco = standard_sop
         profile.sop_recommendation_details = llm_profile.sop_recommendation_details
-      elif not profile.standard_sop_reco:
-        # reco 被跳过时，兜底保证 standard_sop_reco 不为空
-        profile.standard_sop_reco = self.calc_standard_sop_reco(uid, profile, old_profile)
+        profile.playback_recommendations = preference_snapshot
       if sleep_insight:
         profile.sleep_insight = sleep_insight
       if analysis_reports is not None:

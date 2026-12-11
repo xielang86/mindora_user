@@ -18,7 +18,7 @@ V4_GROUPS = {
     "internal:scene_history": ("mindora_record",),
     "internal:sop_tags": ("sop_tag_profile",),
     "internal:reco_details": ("sop_recommendation_details",),
-    "recommendation:current": ("sleep_scenarios_reco", "standard_sop_reco"),
+    "recommendation:current": ("sleep_scenarios_reco", "standard_sop_reco", "playback_recommendations"),
     "analysis:insight": ("sleep_insight",),
     "analysis:content": ("bedtime_advice", "analysis_reports", "weekly_sleep_copy"),
     "engagement:popup": ("popup_states", "inbox_messages"),
